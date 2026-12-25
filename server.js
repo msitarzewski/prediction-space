@@ -1,21 +1,13 @@
-const http = require('http');
-const https = require('https');
-const fs = require('fs');
-const path = require('path');
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { isIPv6 } from 'node:net';
+import { createHash } from 'node:crypto';
+import { Feed } from './feed.js';
 
-const HTTP_PORT = 8003;
-const ROOT = __dirname;
+const HTTP_PORT = Number(process.env.PORT) || 8003;
+const ROOT = import.meta.dirname;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
-
-// ---- Global safety net ------------------------------------------------------
-// Never let an unhandled error kill the process.
-
-process.on('uncaughtException', (err) => {
-  console.error('Uncaught exception (server still running):', err.message);
-});
-process.on('unhandledRejection', (err) => {
-  console.error('Unhandled rejection (server still running):', err);
-});
 
 // ---- MIME types -------------------------------------------------------------
 
@@ -54,7 +46,7 @@ function getMimeType(filePath) {
 // ---- Rate limiter (per-IP, sliding window) ----------------------------------
 
 const RATE_WINDOW_MS = 60_000; // 1 minute
-const RATE_MAX = 30;           // 30 proxy requests per minute per IP
+const RATE_MAX = 30;           // 30 API requests per minute per IP
 const MAX_TRACKED_IPS = 10_000;
 const rateBuckets = new Map();  // ip -> [timestamps]
 
@@ -66,7 +58,7 @@ setInterval(() => {
     if (valid.length === 0) rateBuckets.delete(ip);
     else rateBuckets.set(ip, valid);
   }
-}, 300_000);
+}, 300_000).unref();
 
 function isRateLimited(ip) {
   const now = Date.now();
@@ -91,34 +83,40 @@ function isRateLimited(ip) {
 }
 
 function getClientIP(req) {
-  // Trust X-Forwarded-For from Caddy
+  // Cloudflare sets this itself; a client can put anything in X-Forwarded-For
+  const cloudflare = req.headers['cf-connecting-ip'];
+  if (cloudflare) return network(cloudflare);
   const forwarded = req.headers['x-forwarded-for'];
-  if (forwarded) return forwarded.split(',')[0].trim();
-  return req.socket.remoteAddress || 'unknown';
+  if (forwarded) return network(forwarded.split(',')[0].trim());
+  return network(req.socket.remoteAddress || 'unknown');
 }
 
-// ---- Proxy whitelist --------------------------------------------------------
-
-const ALLOWED_PROXY_PATHS = ['/events', '/markets', '/tags'];
-
-function isAllowedProxyPath(urlPath) {
-  // urlPath is everything after /api, e.g. "/events?active=true..."
-  const pathOnly = urlPath.split('?')[0];
-  return ALLOWED_PROXY_PATHS.some(p => pathOnly === p || pathOnly.startsWith(p + '/'));
+/** One IPv6 connection comes with 2^64 addresses, so limits count its /64 as one visitor. */
+export function network(ip) {
+  if (!isIPv6(ip) || ip.includes('.')) return ip;
+  const [head, tail] = ip.split('::').map((part) => (part ? part.split(':') : []));
+  const groups = tail ? [...head, ...new Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`;
 }
 
-// ---- Blocked static paths ---------------------------------------------------
+// ---- Public files -----------------------------------------------------------
 
-function isBlockedPath(urlPath) {
-  const basename = path.basename(urlPath);
-  // Block dotfiles, logs, shell scripts, pem files
-  if (basename.startsWith('.')) return true;
-  if (basename.endsWith('.log')) return true;
-  if (basename.endsWith('.sh')) return true;
-  if (basename.endsWith('.pem')) return true;
-  // Block certs directory
-  if (urlPath.startsWith('/certs')) return true;
-  return false;
+// Only what the page needs. Everything else in the folder stays private.
+const PUBLIC_FILE = /^\/(?:src\/(?:[\w-]+\/)*[\w-]+\.js|images\/[\w-]+\.(?:png|jpg|svg|webp))$/;
+
+// Scripts are served under /v/<version>/, where the version changes with their
+// content. The CDN and browsers cache them for hours, and after a deploy an old
+// scene.js must never be paired with a new main.js.
+const VERSIONED = /^\/v\/([0-9a-f]+)(\/.*)$/;
+
+export function sourceVersion(root = ROOT) {
+  const hash = createHash('sha256');
+  const dir = path.join(root, 'src');
+  for (const name of fs.readdirSync(dir, { recursive: true }).sort()) {
+    const { mtimeMs, size } = fs.statSync(path.join(dir, name));
+    hash.update(`${name}:${mtimeMs}:${size}\n`);
+  }
+  return hash.digest('hex').slice(0, 12);
 }
 
 // ---- Safe response helper ---------------------------------------------------
@@ -132,12 +130,82 @@ function safeEnd(res, statusCode, body) {
   } catch { /* client already gone */ }
 }
 
+// ---- API --------------------------------------------------------------------
+
+const MAX_VIEWERS = 1_000;
+const MAX_VIEWERS_PER_IP = 20;
+const viewersByIP = new Map();
+
+function sendJSON(res, body, maxAge) {
+  res.writeHead(200, {
+    'Content-Type': MIME_TYPES['.json'],
+    'Cache-Control': `public, max-age=${maxAge}`,
+  });
+  res.end(JSON.stringify(body));
+}
+
+function openStream(req, res, feed, ip) {
+  const mine = viewersByIP.get(ip) ?? 0;
+  if (feed.viewers.size >= MAX_VIEWERS || mine >= MAX_VIEWERS_PER_IP) {
+    safeEnd(res, 503, 'Too Many Viewers');
+    return;
+  }
+  viewersByIP.set(ip, mine + 1);
+  res.on('close', () => {
+    const left = viewersByIP.get(ip) - 1;
+    if (left > 0) viewersByIP.set(ip, left);
+    else viewersByIP.delete(ip);
+  });
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    'X-Accel-Buffering': 'no',
+  });
+  res.flushHeaders();
+  feed.addViewer(res);
+}
+
+async function handleAPI(req, res, feed) {
+  const ip = getClientIP(req);
+  if (isRateLimited(ip)) {
+    safeEnd(res, 429, 'Too Many Requests');
+    return;
+  }
+
+  const route = req.url.split('?')[0];
+  if (route === '/api/stream' && req.method === 'GET') {
+    openStream(req, res, feed, ip);
+    return;
+  }
+  if (route !== '/api/snapshot' && route !== '/api/history') {
+    safeEnd(res, 404, 'Not Found');
+    return;
+  }
+
+  try {
+    if (!feed.fresh) await feed.refresh();
+  } catch (err) {
+    console.error('Snapshot failed:', err.message);
+    if (feed.events.length === 0) {
+      safeEnd(res, 502, 'Market data unavailable');
+      return;
+    }
+    // Otherwise serve what we have; updatedAt says how old it is.
+  }
+  if (route === '/api/snapshot') {
+    sendJSON(res, feed.snapshot(), 10);
+    return;
+  }
+  const history = await feed.history();
+  if (Object.keys(history.series).length === 0) safeEnd(res, 502, 'Price history unavailable');
+  else sendJSON(res, history, 60);
+}
+
 // ---- Request handler --------------------------------------------------------
 
-function handleRequest(req, res) {
+function handleRequest(req, res, feed) {
   try {
-    // Only allow GET and OPTIONS
-    if (req.method !== 'GET' && req.method !== 'OPTIONS') {
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       safeEnd(res, 405, 'Method Not Allowed');
       return;
     }
@@ -147,8 +215,10 @@ function handleRequest(req, res) {
     if (ALLOWED_ORIGIN === '*' || origin === ALLOWED_ORIGIN) {
       res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -156,37 +226,10 @@ function handleRequest(req, res) {
       return;
     }
 
-    // ---- API proxy (GET only, whitelisted paths, rate-limited) ----
     if (req.url.startsWith('/api/')) {
-      const proxyPath = req.url.slice(4); // strip "/api"
-
-      if (!isAllowedProxyPath(proxyPath)) {
-        safeEnd(res, 403, 'Forbidden');
-        return;
-      }
-
-      const clientIP = getClientIP(req);
-      if (isRateLimited(clientIP)) {
-        safeEnd(res, 429, 'Too Many Requests');
-        return;
-      }
-
-      const target = 'https://gamma-api.polymarket.com' + proxyPath;
-      const proxyReq = https.get(target, (proxyRes) => {
-        const headers = {
-          'Content-Type': proxyRes.headers['content-type'] || 'application/json',
-        };
-        if (ALLOWED_ORIGIN === '*' || origin === ALLOWED_ORIGIN) {
-          headers['Access-Control-Allow-Origin'] = ALLOWED_ORIGIN;
-        }
-        res.writeHead(proxyRes.statusCode, headers);
-        proxyRes.pipe(res);
-        proxyRes.on('error', () => safeEnd(res, 502, 'Bad Gateway'));
-      });
-      proxyReq.on('error', () => safeEnd(res, 502, 'Bad Gateway'));
-      proxyReq.setTimeout(10_000, () => {
-        proxyReq.destroy();
-        safeEnd(res, 504, 'Gateway Timeout');
+      handleAPI(req, res, feed).catch((err) => {
+        console.error('API error:', err.message);
+        safeEnd(res, 500, 'Internal Server Error');
       });
       return;
     }
@@ -200,62 +243,70 @@ function handleRequest(req, res) {
       return;
     }
 
-    if (urlPath === '/') {
-      urlPath = '/index.html';
+    if (urlPath === '/' || urlPath === '/index.html') {
+      servePage(res);
+      return;
     }
 
-    // Block sensitive files
-    if (isBlockedPath(urlPath)) {
+    const versioned = urlPath.match(VERSIONED);
+    if (versioned) urlPath = versioned[2];
+    if (!PUBLIC_FILE.test(urlPath)) {
       safeEnd(res, 404, 'Not Found');
       return;
     }
-
-    const filePath = path.join(ROOT, urlPath);
-
-    // Prevent directory traversal
-    if (!filePath.startsWith(ROOT)) {
-      safeEnd(res, 403, 'Forbidden');
-      return;
-    }
-
-    fs.stat(filePath, (err, stats) => {
-      if (err || !stats.isFile()) {
-        const indexPath = path.join(filePath, 'index.html');
-        fs.stat(indexPath, (err2, stats2) => {
-          if (err2 || !stats2.isFile()) {
-            safeEnd(res, 404, 'Not Found');
-            return;
-          }
-          serveFile(indexPath, res);
-        });
-        return;
-      }
-      serveFile(filePath, res);
-    });
+    const immutable = versioned?.[1] === sourceVersion();
+    serveFile(path.join(ROOT, urlPath), res, immutable ? 'public, max-age=31536000, immutable' : 'no-cache');
   } catch (err) {
     console.error('Request handler error:', err.message);
     safeEnd(res, 500, 'Internal Server Error');
   }
 }
 
-function serveFile(filePath, res) {
-  const mimeType = getMimeType(filePath);
-  const stream = fs.createReadStream(filePath);
-
-  stream.on('error', () => safeEnd(res, 500, 'Internal Server Error'));
-
-  res.writeHead(200, { 'Content-Type': mimeType });
-  stream.pipe(res);
+function servePage(res) {
+  const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8')
+    .replace('src="src/main.js"', `src="/v/${sourceVersion()}/src/main.js"`);
+  res.writeHead(200, { 'Content-Type': MIME_TYPES['.html'], 'Cache-Control': 'no-cache' });
+  res.end(html);
 }
 
-// ---- Start server -----------------------------------------------------------
+function serveFile(filePath, res, cacheControl) {
+  const stream = fs.createReadStream(filePath);
+  stream.on('open', () => {
+    res.writeHead(200, { 'Content-Type': getMimeType(filePath), 'Cache-Control': cacheControl });
+    stream.pipe(res);
+  });
+  stream.on('error', (err) => safeEnd(res, err.code === 'ENOENT' ? 404 : 500, 'Not Found'));
+  res.on('close', () => stream.destroy());
+}
 
-const server = http.createServer(handleRequest);
+// ---- Server -----------------------------------------------------------------
 
-// Kill idle connections after 30 seconds, headers must arrive within 10
-server.timeout = 30_000;
-server.headersTimeout = 10_000;
+export function createServer(feed) {
+  const server = http.createServer((req, res) => handleRequest(req, res, feed));
 
-server.listen(HTTP_PORT, () => {
-  console.log(`prediction-space running on http://0.0.0.0:${HTTP_PORT}`);
-});
+  // Kill idle connections after 30 seconds, headers must arrive within 10.
+  // Live streams stay open: the feed writes to them every 10 seconds.
+  server.timeout = 30_000;
+  server.headersTimeout = 10_000;
+  return server;
+}
+
+if (import.meta.main) {
+  // Never let an unhandled error kill the process.
+  process.on('uncaughtException', (err) => {
+    console.error('Uncaught exception (server still running):', err.message);
+  });
+  process.on('unhandledRejection', (err) => {
+    console.error('Unhandled rejection (server still running):', err);
+  });
+
+  const server = createServer(new Feed());
+  // Except this one: without a port there is nothing to keep running for.
+  server.once('error', (err) => {
+    console.error('Cannot start:', err.message);
+    process.exit(1);
+  });
+  server.listen(HTTP_PORT, () => {
+    console.log(`prediction-space running on http://0.0.0.0:${HTTP_PORT}`);
+  });
+}

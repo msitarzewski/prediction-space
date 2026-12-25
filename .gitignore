@@ -3,3 +3,7 @@ server.log
 *.pem
 certs/
 .DS_Store
+
+# Personal server scripts
+deploy.sh
+generate-certs.sh

@@ -1,277 +1,347 @@
 /**
- * Polymarket Data Service
+ * Polymarket data model + live client
  *
- * Pure ES module that fetches prediction market data from the Polymarket
- * Gamma API, normalizes it, and provides polling with change detection.
- * No dependencies — runs in the browser with the native fetch API.
+ * Shared by both sides, with no dependencies:
+ *   - the server (feed.js) uses the pure functions to shape raw Gamma API events
+ *   - the browser uses MarketFeed to receive snapshots and live prices
  */
-
-// Proxy through our server to avoid CORS issues
-const BASE_URL = '/api';
 
 // ---------------------------------------------------------------------------
-// Fetching
+// Categories
 // ---------------------------------------------------------------------------
 
-async function fetchJSON(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Polymarket API ${res.status}: ${res.statusText}`);
-  return res.json();
-}
+// Whole-tag matches only. Substring matching puts "Ukraine" in tech, because of "ai".
+export const CATEGORIES = [
+  { key: 'politics', label: 'Politics', tags: ['politics', 'elections', 'us election', 'world elections', 'global elections', 'trump', 'trump cabinet', 'congress', 'primaries', 'mentions'] },
+  { key: 'world',    label: 'World',    tags: ['geopolitics', 'world', 'middle east', 'military strikes', 'iran', 'israel', 'ukraine', 'russia', 'china', 'venezuela', 'cuba', 'nato', 'europe'] },
+  { key: 'sports',   label: 'Sports',   tags: ['sports', 'games', 'nfl', 'nba', 'mlb', 'nhl', 'mls', 'cfb', 'soccer', 'football', 'basketball', 'boxing', 'ufc', 'tennis', 'golf', 'esports', 'cricket', 'formula 1'] },
+  { key: 'crypto',   label: 'Crypto',   tags: ['crypto', 'crypto prices', 'bitcoin', 'ethereum', 'solana', 'xrp', 'token launch', 'fdv', 'pre-market'] },
+  { key: 'finance',  label: 'Finance',  tags: ['finance', 'fed', 'fomc', 'fed rates', 'stocks', 'earnings', 'ipos', 'commodities', 'economy', 'business'] },
+  { key: 'tech',     label: 'Tech',     tags: ['tech', 'big tech', 'ai', 'openai', 'nvidia'] },
+  { key: 'science',  label: 'Science',  tags: ['science', 'weather', 'climate', 'climate & weather', 'climate & science', 'space', 'aliens', 'health'] },
+  { key: 'culture',  label: 'Culture',  tags: ['culture', 'pop culture', 'movies', 'music', 'awards', 'celebrities', 'gaming', 'tweet markets', 'christmas'] },
+  { key: 'other',    label: 'Other',    tags: [] },
+];
 
-/**
- * Fetch top markets ordered by 24-hour volume.
- */
-export async function fetchTopMarkets(limit = 50) {
-  const url = `${BASE_URL}/events?active=true&closed=false&order=volume24hr&ascending=false&limit=${limit}`;
-  const events = await fetchJSON(url);
-  return events.map(normalizeEvent);
-}
+// These describe the subject outright, so they win wherever they sit in the tag list.
+const DECISIVE_TAGS = new Map([
+  ['sports', 'sports'], ['crypto', 'crypto'], ['fed', 'finance'], ['weather', 'science'], ['christmas', 'culture'],
+]);
+const TAG_TO_CATEGORY = new Map(CATEGORIES.flatMap((c) => c.tags.map((t) => [t, c.key])));
 
-/**
- * Fetch markets closest to their resolution date.
- */
-export async function fetchNearResolution(limit = 20) {
-  const url = `${BASE_URL}/events?active=true&closed=false&order=endDate&ascending=true&limit=${limit}`;
-  const events = await fetchJSON(url);
-  return events.map(normalizeEvent);
+/** Pick a category from Gamma tags (objects with a label, or plain strings). */
+export function classifyTags(tags) {
+  const labels = (Array.isArray(tags) ? tags : [])
+    .map((t) => String(t?.label ?? t?.slug ?? t ?? '').trim().toLowerCase());
+  for (const l of labels) if (DECISIVE_TAGS.has(l)) return DECISIVE_TAGS.get(l);
+  for (const l of labels) if (TAG_TO_CATEGORY.has(l)) return TAG_TO_CATEGORY.get(l);
+  return 'other';
 }
 
 // ---------------------------------------------------------------------------
 // Normalization
 // ---------------------------------------------------------------------------
 
-function normalizeEvent(event) {
-  const markets = Array.isArray(event.markets) ? event.markets : [];
+export const MAX_OUTCOMES = 8;
 
-  const outcomes = markets.flatMap((m) => {
-    const names = safeJSON(m.outcomes) || [];
-    const prices = safeJSON(m.outcomePrices) || [];
+function toNumber(value) {
+  const n = typeof value === 'number' ? value : parseFloat(value);
+  return Number.isFinite(n) ? n : null;
+}
 
-    // Binary Yes/No sub-market in a multi-market event:
-    // use the market's own title as the outcome name with the Yes price
-    const isBinary = names.length === 2
-      && names[0].toLowerCase() === 'yes'
-      && names[1].toLowerCase() === 'no';
+function parseList(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
-    if (isBinary && markets.length > 1) {
-      const label = m.groupItemTitle || m.question || m.title || names[0];
-      const yesPrice = prices[0] !== undefined ? parseFloat(prices[0]) : null;
-      return [{ name: label, price: yesPrice }];
+function isYesNo(names) {
+  return names.length === 2
+    && String(names[0]).toLowerCase() === 'yes'
+    && String(names[1]).toLowerCase() === 'no';
+}
+
+const isOpen = (m) => m.active !== false && !m.closed && !m.archived;
+
+/**
+ * The markets that answer the event's own question.
+ *
+ * Settled sub-markets are dropped: a price level Bitcoin hit in March sits at
+ * 100% forever and would otherwise look like the leading outcome. A game also
+ * carries hundreds of prop bets, so only its moneyline counts, and an event made
+ * of nothing but prop bets has no question of its own.
+ */
+function headlineMarkets(markets) {
+  const isGame = markets.some((m) => m.sportsMarketType);
+  return markets.filter((m) => isOpen(m) && (!isGame || m.sportsMarketType === 'moneyline'));
+}
+
+/**
+ * Which outcome (sorted by price, highest first) an event is known by: the least
+ * likely one that is still more likely than not, or the front-runner if none is.
+ *
+ * When only one outcome can win, that is simply the favourite. On a ladder such
+ * as "Bitcoin above ___" it is the rung in play, not a trivial one at 100%.
+ */
+function headlineIndex(outcomes) {
+  const likely = outcomes.filter((o) => o.price >= 0.5).length;
+  return Math.max(likely - 1, 0);
+}
+
+/** ISO date, or null for a missing or malformed one. */
+function toDate(value) {
+  const date = new Date(value ?? NaN);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+/**
+ * Shape a raw Gamma event into what the app draws, or null when nothing in it
+ * is still open. Outcomes are sorted by price; `headline` is the key of the one
+ * the event is known by, and it holds until the next snapshot so that labels
+ * don't flicker while live prices cross.
+ */
+export function normalizeEvent(raw) {
+  const markets = Array.isArray(raw.markets) ? raw.markets : [];
+  const headline = headlineMarkets(markets);
+
+  let binary = false;
+  const outcomes = headline.flatMap((m) => {
+    const names = parseList(m.outcomes);
+    const prices = parseList(m.outcomePrices);
+    const tokens = parseList(m.clobTokenIds);
+    const change = toNumber(m.oneDayPriceChange);
+    const outcome = (name, i) => ({
+      key: `${m.id}:${i}`,
+      name: String(name),
+      price: toNumber(prices[i]),
+      change: change === null ? null : (i === 0 ? change : -change),
+      token: tokens[i] ?? null,
+    });
+
+    if (isYesNo(names)) {
+      if (markets.length === 1 || (headline.length === 1 && !m.groupItemTitle)) {
+        binary = true;
+        return [outcome('Yes', 0)];
+      }
+      return [outcome(m.groupItemTitle || m.question || 'Yes', 0)];
     }
+    return names.map(outcome);
+  }).filter((o) => o.price !== null);
 
-    return names.map((name, i) => ({
-      name,
-      price: prices[i] !== undefined ? parseFloat(prices[i]) : null,
-    }));
-  });
+  if (outcomes.length === 0) return null;
+  outcomes.sort((a, b) => b.price - a.price);
+  const index = headlineIndex(outcomes);
+  const start = Math.max(Math.min(index - 3, outcomes.length - MAX_OUTCOMES), 0);
 
-  // Aggregate volume across sub-markets
-  const totalVolume = markets.reduce((sum, m) => sum + (parseFloat(m.volume) || 0), 0);
-  const volume24hr = markets.reduce((sum, m) => sum + (parseFloat(m.volume24hr) || 0), 0);
-  const liquidity = markets.reduce((sum, m) => sum + (parseFloat(m.liquidity) || 0), 0);
-
-  // Category from tags
-  const tags = Array.isArray(event.tags) ? event.tags : [];
-  const category = tags.length > 0
-    ? (typeof tags[0] === 'object' ? tags[0].label || tags[0].slug || '' : String(tags[0]))
-    : '';
+  const sum = (field) => markets.reduce((total, m) => total + (toNumber(m[field]) ?? 0), 0);
 
   return {
-    id: event.id,
-    title: event.title || '',
-    slug: event.slug || '',
-    category,
-    volume24hr,
-    totalVolume,
-    liquidity,
-    outcomes,
-    endDate: event.endDate || null,
-    startDate: event.startDate || null,
-    image: event.image || null,
+    id: String(raw.id),
+    title: raw.title || '',
+    slug: raw.slug || '',
+    category: classifyTags(raw.tags),
+    volume24hr: sum('volume24hr'),
+    totalVolume: sum('volume'),
+    endDate: toDate(raw.endDate),
+    startsAt: toDate(headline[0].gameStartTime),
+    binary,
+    headline: outcomes[index].key,
+    outcomes: outcomes.slice(start, start + MAX_OUTCOMES),
+    moreOutcomes: Math.max(outcomes.length - MAX_OUTCOMES, 0),
   };
 }
 
-function safeJSON(value) {
-  if (Array.isArray(value)) return value;
-  if (typeof value !== 'string') return null;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return null;
-  }
+/** The outcome an event is known by. See headlineIndex. */
+export function headlineOutcome(event) {
+  return event.outcomes.find((o) => o.key === event.headline);
+}
+
+/**
+ * Price from an order book, the way Polymarket shows it: the midpoint, unless
+ * the spread is wider than 10 cents, when the last trade is more honest.
+ */
+export function bookPrice({ bid, ask, last }) {
+  if (bid != null && ask != null && ask >= bid && ask - bid <= 0.1) return (bid + ask) / 2;
+  return last ?? null;
 }
 
 // ---------------------------------------------------------------------------
-// Change Detection
+// Formatting
 // ---------------------------------------------------------------------------
 
-/**
- * Compare two snapshots and return arrays of volume spikes and price swings.
- *
- * Volume spike:  volume24hr increased > 50 % between polls.
- * Price swing:   any outcome price changed by > 10 percentage points.
- */
-function detectChanges(previous, current) {
-  const prevMap = new Map(previous.map((e) => [e.id, e]));
-  const spikes = [];
-  const swings = [];
+export function formatPercent(price) {
+  if (price == null) return '–';
+  const pct = price * 100;
+  if (pct > 0 && pct < 1) return '<1%';
+  if (pct > 99 && pct < 100) return '>99%';
+  return `${Math.round(pct)}%`;
+}
 
-  for (const cur of current) {
-    const prev = prevMap.get(cur.id);
-    if (!prev) continue;
+/** Signed change in whole percentage points with an arrow, or '' when it rounds to zero. */
+export function formatChange(change) {
+  const points = Math.round((change ?? 0) * 100);
+  if (points === 0) return '';
+  return `${points > 0 ? '▲' : '▼'}${Math.abs(points)}`;
+}
 
-    // Volume spike detection
-    if (prev.volume24hr > 0 && cur.volume24hr > prev.volume24hr * 1.5) {
-      spikes.push({
-        event: cur,
-        previousVolume: prev.volume24hr,
-        currentVolume: cur.volume24hr,
-        increasePercent: ((cur.volume24hr - prev.volume24hr) / prev.volume24hr) * 100,
-      });
-    }
+export function formatVolume(v) {
+  if (v == null) return '–';
+  if (v >= 999_950) return `$${(v / 1_000_000).toFixed(1)}M`; // from here on, "$1000.0K"
+  if (v >= 999.5) return `$${(v / 1_000).toFixed(1)}K`;
+  return `$${Math.round(v)}`;
+}
 
-    // Price swing detection — match outcomes by name
-    const prevOutcomes = new Map(prev.outcomes.map((o) => [o.name, o.price]));
-    for (const outcome of cur.outcomes) {
-      const prevPrice = prevOutcomes.get(outcome.name);
-      if (prevPrice == null || outcome.price == null) continue;
-      const delta = Math.abs(outcome.price - prevPrice);
-      if (delta > 0.10) {
-        swings.push({
-          event: cur,
-          outcome: outcome.name,
-          previousPrice: prevPrice,
-          currentPrice: outcome.price,
-          delta,
-        });
-      }
-    }
+/** Where an event stands: time left, or for a game whether it has started. */
+export function timing(event, now = Date.now()) {
+  const settled = headlineOutcome(event).price >= 0.99;
+  if (event.startsAt) {
+    const wait = timeUntil(event.startsAt, now);
+    if (wait) return `Starts in ${wait}`;
+    return settled ? 'Awaiting result' : 'In play';
   }
+  if (!event.endDate) return 'No end date';
+  const left = timeUntil(event.endDate, now);
+  return left ? `${left} left` : 'Awaiting result';
+}
 
-  return { spikes, swings };
+/** Time from now in words, or '' once it has passed. */
+export function timeUntil(dateStr, now = Date.now()) {
+  const ms = new Date(dateStr) - now;
+  if (!(ms > 0)) return '';
+  const plural = (n, unit) => `${n} ${unit}${n === 1 ? '' : 's'}`;
+  const hours = ms / 3_600_000;
+  if (hours < 1) return plural(Math.max(Math.round(hours * 60), 1), 'minute');
+  if (hours < 48) return plural(Math.round(hours), 'hour');
+  const days = hours / 24;
+  if (days < 60) return plural(Math.round(days), 'day');
+  return plural(Math.round(days / 30.4), 'month');
 }
 
 // ---------------------------------------------------------------------------
-// Polling Manager
+// Browser client
 // ---------------------------------------------------------------------------
 
+const RETRY_MIN_MS = 2_000;
+const RETRY_MAX_MS = 60_000;
+const HISTORY_REFRESH_MS = 15 * 60_000;
+const SILENCE_MS = 5 * 60_000; // snapshots come every two minutes
+
 /**
- * PolymarketPoller
+ * MarketFeed
  *
- * Extends EventTarget so consumers can listen for:
- *   "update"       — fires every successful poll with { topMarkets, nearResolution }
- *   "volumeSpike"  — fires when a market's 24h volume jumps > 50 %
- *   "priceSwing"   — fires when an outcome price shifts > 10 pp
- *   "error"        — fires when a poll fails
+ * One server-sent-events stream carrying full snapshots and live price changes.
+ *   "update"   — a new set of events             { events, stale }
+ *   "tick"     — prices moved                    { changed: Map<eventId, delta> }
+ *   "history"  — hourly prices for the past week { t0, step, series }
+ *   "status"   — 'live' | 'delayed' (the server can't reach Polymarket) | 'reconnecting'
  */
-export class PolymarketPoller extends EventTarget {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.interval=120000]  Polling interval in ms (default 2 min)
-   * @param {number} [options.topLimit=50]      Number of top markets to fetch
-   * @param {number} [options.nearLimit=20]     Number of near-resolution markets
-   */
-  constructor(options = {}) {
+export class MarketFeed extends EventTarget {
+  constructor(baseUrl = '/api') {
     super();
-    this.interval = options.interval ?? 120_000;
-    this.topLimit = options.topLimit ?? 50;
-    this.nearLimit = options.nearLimit ?? 20;
-
-    this._timerId = null;
-    this._previousTop = [];
-    this._previousNear = [];
-
-    // Latest data accessible synchronously after first poll
-    this.topMarkets = [];
-    this.nearResolution = [];
+    this.baseUrl = baseUrl;
+    this.events = [];
+    this._source = null;
+    this._retryTimer = null;
+    this._retryMs = RETRY_MIN_MS;
+    this._byKey = new Map(); // outcome key -> { event, outcome }
+    this._historyAt = 0;
+    this._historyKeys = new Set(); // headline outcomes the history was asked for
+    this._silenceTimer = null;
   }
 
-  /** Start polling. Performs an initial fetch immediately. */
   start() {
-    if (this._timerId !== null) return; // already running
-    this._poll(); // first poll right away
-    this._timerId = setInterval(() => this._poll(), this.interval);
+    if (this._source || this._retryTimer) return;
+    this._connect();
   }
 
-  /** Stop polling. */
   stop() {
-    if (this._timerId !== null) {
-      clearInterval(this._timerId);
-      this._timerId = null;
+    clearTimeout(this._retryTimer);
+    clearTimeout(this._silenceTimer);
+    this._retryTimer = null;
+    this._source?.close();
+    this._source = null;
+  }
+
+  _emit(type, detail) {
+    this.dispatchEvent(new CustomEvent(type, { detail }));
+  }
+
+  _connect() {
+    const source = new EventSource(`${this.baseUrl}/stream`);
+    this._source = source;
+
+    const reconnect = () => {
+      this._emit('status', 'reconnecting');
+      this.stop();
+      this._retryTimer = setTimeout(() => {
+        this._retryTimer = null;
+        this._connect();
+      }, this._retryMs);
+      this._retryMs = Math.min(this._retryMs * 2, RETRY_MAX_MS);
+    };
+    // A connection can die without an error, and then nothing would ever arrive again.
+    const heard = () => {
+      clearTimeout(this._silenceTimer);
+      this._silenceTimer = setTimeout(reconnect, SILENCE_MS);
+    };
+    heard();
+
+    source.addEventListener('snapshot', (e) => {
+      heard();
+      this._retryMs = RETRY_MIN_MS;
+      const { events, stale } = JSON.parse(e.data);
+      this._emit('status', stale ? 'delayed' : 'live');
+      this._setEvents(events, stale);
+    });
+    source.addEventListener('prices', (e) => this._applyPrices(JSON.parse(e.data)));
+
+    // The browser retries dropped streams by itself but gives up for good on an
+    // HTTP error (a 502 during a deploy, say), so always reconnect on our terms.
+    source.onerror = reconnect;
+  }
+
+  _setEvents(events, stale) {
+    this.events = events;
+    this._byKey.clear();
+    for (const event of events) {
+      for (const outcome of event.outcomes) this._byKey.set(outcome.key, { event, outcome });
     }
+    this._emit('update', { events, stale });
+    const isNew = events.some((e) => !this._historyKeys.has(e.headline));
+    if (isNew || Date.now() - this._historyAt > HISTORY_REFRESH_MS) this._loadHistory();
   }
 
-  /** Whether the poller is currently running. */
-  get running() {
-    return this._timerId !== null;
+  _applyPrices(prices) {
+    const changed = new Map();
+    for (const [key, price] of Object.entries(prices)) {
+      const hit = this._byKey.get(key);
+      if (!hit) continue;
+      const delta = price - hit.outcome.price;
+      hit.outcome.price = price;
+      if (hit.outcome.change != null) hit.outcome.change += delta;
+      const previous = changed.get(hit.event.id) ?? 0;
+      changed.set(hit.event.id, Math.max(previous, Math.abs(delta)));
+    }
+    if (changed.size > 0) this._emit('tick', { changed });
   }
 
-  /** Perform a single poll (public so callers can force a refresh). */
-  async poll() {
-    return this._poll();
-  }
-
-  // ---- internal -----------------------------------------------------------
-
-  async _poll() {
+  async _loadHistory() {
+    this._historyAt = Date.now();
+    this._historyKeys = new Set(this.events.map((e) => e.headline));
     try {
-      const [top, near] = await Promise.all([
-        fetchTopMarkets(this.topLimit),
-        fetchNearResolution(this.nearLimit),
-      ]);
-
-      // Detect changes against previous snapshot
-      if (this._previousTop.length > 0) {
-        const { spikes, swings } = detectChanges(this._previousTop, top);
-        for (const spike of spikes) {
-          this.dispatchEvent(new CustomEvent('volumeSpike', { detail: spike }));
-        }
-        for (const swing of swings) {
-          this.dispatchEvent(new CustomEvent('priceSwing', { detail: swing }));
-        }
-      }
-
-      if (this._previousNear.length > 0) {
-        const { spikes, swings } = detectChanges(this._previousNear, near);
-        for (const spike of spikes) {
-          this.dispatchEvent(new CustomEvent('volumeSpike', { detail: spike }));
-        }
-        for (const swing of swings) {
-          this.dispatchEvent(new CustomEvent('priceSwing', { detail: swing }));
-        }
-      }
-
-      // Store for next comparison
-      this._previousTop = top;
-      this._previousNear = near;
-
-      // Expose latest data
-      this.topMarkets = top;
-      this.nearResolution = near;
-
-      this.dispatchEvent(
-        new CustomEvent('update', { detail: { topMarkets: top, nearResolution: near } }),
-      );
+      const res = await fetch(`${this.baseUrl}/history`);
+      if (!res.ok) throw new Error(`History ${res.status}`);
+      const history = await res.json();
+      if (Object.keys(history.series).length === 0) throw new Error('nothing in it');
+      this._emit('history', history);
     } catch (err) {
-      this.dispatchEvent(new CustomEvent('error', { detail: err }));
+      this._historyAt = 0; // try again with the next snapshot
+      console.warn('Price history unavailable:', err.message);
     }
   }
-}
-
-// ---------------------------------------------------------------------------
-// Convenience singleton
-// ---------------------------------------------------------------------------
-
-let _defaultPoller = null;
-
-/**
- * Returns a shared PolymarketPoller instance (created on first call).
- * Useful when multiple parts of the app want the same data stream.
- */
-export function getPoller(options) {
-  if (!_defaultPoller) {
-    _defaultPoller = new PolymarketPoller(options);
-  }
-  return _defaultPoller;
 }
