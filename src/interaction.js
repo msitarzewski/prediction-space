@@ -1,417 +1,460 @@
 /**
  * Interaction
  *
- * Desktop: mouse click → HTML detail panel (unchanged).
- * VR: gaze (head direction) highlights spheres, pinch selects → 3D panel.
- * Close button on the 3D panel to dismiss (gaze + pinch).
- * Two-hand pinch: zoom/rotate marketsGroup. Head is fully decoupled.
+ * Screen: hover and click markets → HTML detail panel.
+ * Headset: look at a market and pinch → 3D panel with a close button.
+ * Both: pick the title of a section to bring it to the front.
+ * Two-hand pinch: move/rotate marketsGroup. Head is fully decoupled.
  */
 
 import * as THREE from 'three';
-import { scene, camera, renderer, controllers, hands } from './scene.js';
-import { getMarketMeshes, getMarketsGroup } from './visualization.js';
+import { scene, camera, renderer, controllers, hands, getViewer, flyTo, leaveCloseUp, DRAG_PX } from './scene.js';
+import {
+  getEntry, getTargets, getHeadingTargets, getMarketsGroup, getHistory, getTimeCursor, setHovered, setSelected, chanceColor,
+} from './visualization.js';
+import {
+  headlineOutcome, formatPercent, formatChange, formatVolume, timing,
+} from './data/polymarket.js';
 
 // ---- DOM refs ---------------------------------------------------------------
 
-const detailPanel = document.getElementById('detail-panel');
-const detailTitle = document.getElementById('detail-title');
-const detailOutcomes = document.getElementById('detail-outcomes');
-const detailMeta = document.getElementById('detail-meta');
-const detailClose = document.getElementById('detail-close');
+const $ = (id) => document.getElementById(id);
+const panel = $('detail-panel');
 
-// ---- Raycaster --------------------------------------------------------------
+// ---- Selection --------------------------------------------------------------
+
+let selectedId = null;
+const listeners = new Set();
+
+/** Called with the selected event, or null, whenever the selection changes. */
+export function onSelect(listener) {
+  listeners.add(listener);
+}
+
+/** Open a market. `fly` brings the camera to it, for selections made outside the 3D view. */
+export function selectMarket(id, { fly = false } = {}) {
+  const entry = getEntry(id);
+  if (!entry) return;
+  selectedId = id;
+  setSelected(id);
+  if (renderer.xr.isPresenting) {
+    showXRPanel(entry.event);
+  } else {
+    renderDetail();
+    panel.hidden = false;
+  }
+  listeners.forEach((listener) => listener(entry.event));
+  if (fly && !renderer.xr.isPresenting) flyTo(entry.focus);
+}
+
+export function clearSelection() {
+  if (selectedId === null) return;
+  selectedId = null;
+  setSelected(null);
+  panel.hidden = true;
+  leaveCloseUp();
+  xrPanel.visible = false;
+  listeners.forEach((listener) => listener(null));
+}
+
+let sectionListener;
+
+/** Called with a category when its title is picked, or null when the viewer steps back from one. */
+export function onSection(listener) {
+  sectionListener = listener;
+}
+
+/** Close the open market, or if there is none, put the section in front back in its place. */
+export function stepBack() {
+  if (selectedId !== null) clearSelection();
+  else sectionListener(null);
+}
+
+/** Refresh whichever panel is open after prices, history or the time shown changed. */
+export function refreshSelection(changed) {
+  if (selectedId === null || (changed && !changed.has(selectedId))) return;
+  const entry = getEntry(selectedId);
+  if (!entry) clearSelection();
+  else if (xrPanel.visible) drawXRPanel(entry.event);
+  else if (!panel.hidden) renderDetail();
+}
+
+// ---- Sparkline (shared by both panels) --------------------------------------
+
+/** The past week plus the live price, scaled into a w × h box. */
+function sparkline(event, w, h) {
+  const history = getHistory();
+  const past = history?.series[event.headline];
+  if (!past) return null;
+  const values = [...past, headlineOutcome(event).price];
+  const known = values.filter((v) => v !== null);
+  // At least 10 points tall, so noise on a settled market doesn't look like drama
+  const middle = (Math.min(...known) + Math.max(...known)) / 2;
+  const span = Math.max(Math.max(...known) - Math.min(...known), 0.1);
+  const low = Math.min(Math.max(middle - span / 2, 0), 1 - span);
+  const x = (i) => (i / (values.length - 1)) * w;
+  const y = (v) => h - ((v - low) / span) * h;
+  return {
+    values,
+    timeAt: (i) => (i >= past.length ? Date.now() : (history.t0 + i * history.step) * 1000),
+    low, high: low + span, x, y,
+    points: values.map((v, i) => (v === null ? null : [x(i), y(v)])).filter(Boolean),
+  };
+}
+
+const timeFormat = new Intl.DateTimeFormat(undefined, {
+  weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric',
+});
+export const formatTime = (ms) => timeFormat.format(ms);
+
+// ---- Detail panel (screen) --------------------------------------------------
+
+const SPARK_W = 320;
+const SPARK_H = 72;
+const SVG = 'http://www.w3.org/2000/svg';
+
+function svg(name, attributes) {
+  const node = document.createElementNS(SVG, name);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  return node;
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+let spark = null;
+let sparkHover = null; // index under the pointer
+
+function renderSpark(event) {
+  const chart = $('detail-spark');
+  spark = sparkline(event, SPARK_W, SPARK_H);
+  $('detail-history').hidden = !spark;
+  if (!spark) return;
+
+  const nodes = [
+    svg('line', { class: 'spark-base', x1: 0, x2: SPARK_W, y1: SPARK_H, y2: SPARK_H }),
+    svg('polyline', { class: 'spark-line', points: spark.points.map((p) => p.join()).join(' ') }),
+  ];
+  const cursor = getTimeCursor();
+  const at = sparkHover ?? (cursor === null ? spark.values.length - 1 : Math.round(cursor));
+  const value = spark.values[at];
+  if (at < spark.values.length - 1) {
+    nodes.push(svg('line', { class: 'spark-cursor', x1: spark.x(at), x2: spark.x(at), y1: 0, y2: SPARK_H }));
+  }
+  if (value !== null) nodes.push(svg('circle', { class: 'spark-dot', cx: spark.x(at), cy: spark.y(value), r: 4 }));
+  chart.replaceChildren(...nodes);
+  const known = spark.values.filter((v) => v !== null);
+  chart.setAttribute('aria-label',
+    `Past 7 days: from ${formatPercent(known[0])} to ${formatPercent(known.at(-1))}, `
+    + `low ${formatPercent(Math.min(...known))}, high ${formatPercent(Math.max(...known))}`);
+  $('spark-high').textContent = formatPercent(spark.high);
+  $('spark-low').textContent = formatPercent(spark.low);
+  $('spark-readout').textContent = at === spark.values.length - 1
+    ? 'Past 7 days'
+    : `${formatTime(spark.timeAt(at))} · ${formatPercent(value)}`;
+}
+
+$('detail-spark').addEventListener('pointermove', (e) => {
+  const box = e.currentTarget.getBoundingClientRect();
+  const t = Math.min(Math.max((e.clientX - box.left) / box.width, 0), 1);
+  sparkHover = Math.round(t * (spark.values.length - 1));
+  renderSpark(getEntry(selectedId).event);
+});
+$('detail-spark').addEventListener('pointerleave', () => {
+  sparkHover = null;
+  if (selectedId !== null) renderSpark(getEntry(selectedId).event);
+});
+
+function renderDetail() {
+  const { event } = getEntry(selectedId);
+  const headline = headlineOutcome(event);
+
+  $('detail-title').textContent = event.title;
+  $('detail-chance').textContent = formatPercent(headline.price);
+  $('detail-name').textContent = headline.name;
+  const change = formatChange(headline.change);
+  $('detail-change').textContent = change && `${change} pts today`;
+  renderSpark(event);
+
+  const rows = event.binary ? [] : [...event.outcomes].sort((a, b) => b.price - a.price).map((outcome) => {
+    const row = el('div', 'outcome-row');
+    if (outcome === headline) row.classList.add('is-headline');
+    const bar = el('div', 'outcome-bar');
+    const fill = el('div', 'outcome-fill');
+    fill.style.width = `${outcome.price * 100}%`;
+    bar.append(fill);
+    row.append(el('span', 'outcome-name', outcome.name), el('span', 'outcome-pct', formatPercent(outcome.price)), bar);
+    return row;
+  });
+  if (event.moreOutcomes > 0) rows.push(el('div', 'outcome-more', `+ ${event.moreOutcomes} more on Polymarket`));
+  $('detail-outcomes').replaceChildren(...rows);
+  $('detail-outcomes').hidden = rows.length === 0;
+
+  $('detail-volume').textContent = formatVolume(event.volume24hr);
+  $('detail-total').textContent = formatVolume(event.totalVolume);
+  $('detail-ends').textContent = timing(event);
+  $('detail-link').href = `https://polymarket.com/event/${encodeURIComponent(event.slug)}`;
+}
+
+$('detail-close').addEventListener('click', clearSelection);
+
+// ---- Picking (screen and headset) -------------------------------------------
 
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
-const _camPos = new THREE.Vector3();
-const _camDir = new THREE.Vector3();
+let pointerMoved = false;
+let pressedAt = null;
 
-// ---- Helpers ----------------------------------------------------------------
-
-function getMeshList() {
-  const meshes = [];
-  for (const entry of getMarketMeshes().values()) meshes.push(entry.sphere);
-  return meshes;
-}
-
-function escapeHTML(str) {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}
-
-function formatVolume(v) {
-  if (v == null) return '--';
-  if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(1)}M`;
-  if (v >= 1_000) return `$${(v / 1_000).toFixed(1)}K`;
-  return `$${Math.round(v)}`;
-}
-
-function timeUntil(dateStr) {
-  const ms = new Date(dateStr) - Date.now();
-  if (ms <= 0) return 'Resolving now';
-  const hours = ms / (1000 * 60 * 60);
-  if (hours < 1) return `${Math.round(hours * 60)} minutes`;
-  if (hours < 48) return `${Math.round(hours)} hours`;
-  const days = hours / 24;
-  if (days < 30) return `${Math.round(days)} days`;
-  return `${Math.round(days / 30)} months`;
-}
-
-// ---- Desktop interaction (unchanged) ----------------------------------------
-
-function onPointerDown(e) {
-  if (renderer.xr.isPresenting) return;
-  pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
-  pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
-
-  raycaster.setFromCamera(pointer, camera);
-  const intersects = raycaster.intersectObjects(getMeshList(), false);
-  if (intersects.length > 0) {
-    showHTMLDetail(intersects[0].object.userData.eventId);
-  } else {
-    hideHTMLDetail();
+/**
+ * What the raycaster hits: { type: 'close' | 'panel' | 'market' | 'section' | 'nothing' }.
+ * The headset panel is drawn on top of everything, so it also catches rays first.
+ */
+function pick() {
+  if (xrPanel.visible) {
+    const [close] = raycaster.intersectObject(closeButton.mesh);
+    if (close) return { type: 'close', point: close.point };
+    const [surface] = raycaster.intersectObject(board.mesh);
+    if (surface) return { type: 'panel', point: surface.point };
   }
+  const [market] = raycaster.intersectObjects(getTargets(), false);
+  if (market) return { type: 'market', point: market.point, id: market.object.userData.eventId };
+  const [heading] = raycaster.intersectObjects(getHeadingTargets(), false);
+  if (heading) return { type: 'section', point: heading.point, category: heading.object.userData.category };
+  return { type: 'nothing' };
 }
 
-renderer.domElement.addEventListener('pointerdown', onPointerDown);
+function underPointer() {
+  raycaster.setFromCamera(pointer, camera);
+  return pick();
+}
 
-detailClose.addEventListener('click', (e) => {
-  e.stopPropagation();
-  hideHTMLDetail();
+function alongRay(origin, direction) {
+  raycaster.set(origin, direction);
+  return pick();
+}
+
+/** What a click or a pinch does. */
+function activate(target) {
+  if (target.type === 'market') selectMarket(target.id);
+  else if (target.type === 'section') sectionListener(target.category);
+  else if (target.type === 'close') clearSelection();
+  else if (target.type === 'nothing') stepBack();
+}
+
+// ---- Pointer on the 3D view --------------------------------------------------
+
+function trackPointer(e) {
+  pointer.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+}
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  trackPointer(e);
+  pointerMoved = true;
+});
+renderer.domElement.addEventListener('pointerleave', () => {
+  pointerMoved = false;
+  setHovered(null);
+});
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  pressedAt = [e.clientX, e.clientY];
+});
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (renderer.xr.isPresenting || !pressedAt) return;
+  // A drag turns the view; only a click selects.
+  const dragged = Math.hypot(e.clientX - pressedAt[0], e.clientY - pressedAt[1]) > DRAG_PX;
+  pressedAt = null;
+  if (dragged) return;
+  trackPointer(e);
+  activate(underPointer());
 });
 
-// ---- HTML Detail Panel (desktop) --------------------------------------------
-
-function showHTMLDetail(eventId) {
-  const entry = getMarketMeshes().get(eventId);
-  if (!entry) return;
-  const event = entry.event;
-
-  detailTitle.textContent = event.title;
-
-  detailOutcomes.innerHTML = '';
-  const seen = new Map();
-  for (const outcome of event.outcomes) {
-    const existing = seen.get(outcome.name);
-    if (!existing || (outcome.price || 0) > (existing.price || 0)) {
-      seen.set(outcome.name, outcome);
-    }
-  }
-  const deduped = Array.from(seen.values())
-    .filter(o => o.price != null && o.price > 0.005)
-    .sort((a, b) => (b.price || 0) - (a.price || 0));
-  const MAX_OUTCOMES = 6;
-  const shown = deduped.slice(0, MAX_OUTCOMES);
-
-  for (const outcome of shown) {
-    const pct = Math.round(outcome.price * 100);
-    const hue = Math.min(Math.max(outcome.price, 0), 1) * 120;
-    const row = document.createElement('div');
-    row.className = 'outcome-row';
-    row.innerHTML = `
-      <span class="outcome-name">${escapeHTML(outcome.name)}</span>
-      <div class="outcome-bar-bg">
-        <div class="outcome-bar-fill" style="width:${pct}%; background:hsl(${hue},70%,50%)"></div>
-      </div>
-      <span class="outcome-pct">${pct}%</span>
-    `;
-    detailOutcomes.appendChild(row);
-  }
-  if (deduped.length > MAX_OUTCOMES) {
-    const more = document.createElement('div');
-    more.className = 'outcome-name';
-    more.style.marginTop = '4px';
-    more.style.opacity = '0.5';
-    more.textContent = `+ ${deduped.length - MAX_OUTCOMES} more outcomes`;
-    detailOutcomes.appendChild(more);
-  }
-
-  const vol24 = formatVolume(event.volume24hr);
-  const volTotal = formatVolume(event.totalVolume);
-  const timeLeft = event.endDate ? timeUntil(event.endDate) : 'No end date';
-  const link = event.slug
-    ? `<a href="https://polymarket.com/event/${encodeURIComponent(event.slug)}" target="_blank" rel="noopener">View on Polymarket</a>`
-    : '';
-
-  detailMeta.innerHTML = `
-    Volume (24h): ${vol24} &nbsp;|&nbsp; Total: ${volTotal}<br>
-    Resolution: ${timeLeft}<br>
-    ${link}
-  `;
-
-  detailPanel.classList.add('visible');
-}
-
-function hideHTMLDetail() {
-  detailPanel.classList.remove('visible');
-}
-
-// ---- 3D VR Detail Panel -----------------------------------------------------
+// ---- 3D panel (headset) -----------------------------------------------------
 
 const PANEL_W = 1.2;
-const PANEL_H = 0.8;
 const CANVAS_W = 800;
-const CANVAS_H = 500;
+const CANVAS_H = 620;
+const PANEL_H = PANEL_W * (CANVAS_H / CANVAS_W);
+const CLOSE_SIZE = 0.13; // over 4 degrees across at arm's length: easy to look at
 
-const panelCanvas = document.createElement('canvas');
-panelCanvas.width = CANVAS_W;
-panelCanvas.height = CANVAS_H;
-const panelCtx = panelCanvas.getContext('2d');
-
-const panelTexture = new THREE.CanvasTexture(panelCanvas);
-
-const panelMesh = new THREE.Mesh(
-  new THREE.PlaneGeometry(PANEL_W, PANEL_H),
-  new THREE.MeshBasicMaterial({
-    map: panelTexture,
-    transparent: true,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  }),
-);
-
-const vrDetailGroup = new THREE.Group();
-vrDetailGroup.add(panelMesh);
-vrDetailGroup.visible = false;
-scene.add(vrDetailGroup);
-
-// ---- VR Panel Close Button --------------------------------------------------
-
-const CLOSE_BTN_SIZE = 0.1; // 10cm — easy gaze target
-
-const closeBtnCanvas = document.createElement('canvas');
-closeBtnCanvas.width = 64;
-closeBtnCanvas.height = 64;
-const closeBtnCtx = closeBtnCanvas.getContext('2d');
-
-// Draw red circle with X
-closeBtnCtx.fillStyle = 'rgba(200, 50, 50, 1.0)';
-closeBtnCtx.beginPath();
-closeBtnCtx.arc(32, 32, 28, 0, Math.PI * 2);
-closeBtnCtx.fill();
-closeBtnCtx.strokeStyle = '#fff';
-closeBtnCtx.lineWidth = 5;
-closeBtnCtx.lineCap = 'round';
-closeBtnCtx.beginPath();
-closeBtnCtx.moveTo(20, 20);
-closeBtnCtx.lineTo(44, 44);
-closeBtnCtx.moveTo(44, 20);
-closeBtnCtx.lineTo(20, 44);
-closeBtnCtx.stroke();
-
-const closeBtnTexture = new THREE.CanvasTexture(closeBtnCanvas);
-const closeBtnMesh = new THREE.Mesh(
-  new THREE.PlaneGeometry(CLOSE_BTN_SIZE, CLOSE_BTN_SIZE),
-  new THREE.MeshBasicMaterial({
-    map: closeBtnTexture,
-    transparent: true,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  }),
-);
-// Top-right corner of the panel, slightly in front to avoid z-fighting
-closeBtnMesh.position.set(
-  PANEL_W / 2 - CLOSE_BTN_SIZE / 2 - 0.02,
-  PANEL_H / 2 - CLOSE_BTN_SIZE / 2 - 0.02,
-  0.002,
-);
-vrDetailGroup.add(closeBtnMesh);
-
-// ---- Panel canvas rendering -------------------------------------------------
-
-function drawRoundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + w - r, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-  ctx.lineTo(x + w, y + h - r);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-  ctx.lineTo(x + r, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
-  ctx.closePath();
+function canvasPlane(width, height, canvasWidth, canvasHeight) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvasWidth;
+  canvas.height = canvasHeight;
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const mesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(width, height),
+    new THREE.MeshBasicMaterial({
+      map: texture, transparent: true, depthTest: false, depthWrite: false, toneMapped: false, fog: false,
+    }),
+  );
+  return { mesh, texture, ctx: canvas.getContext('2d') };
 }
 
-function renderPanelCanvas(event) {
-  const ctx = panelCtx;
-  ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+const board = canvasPlane(PANEL_W, PANEL_H, CANVAS_W, CANVAS_H);
+board.mesh.renderOrder = 10;
+const closeButton = canvasPlane(CLOSE_SIZE, CLOSE_SIZE, 128, 128);
+closeButton.mesh.renderOrder = 11;
+closeButton.mesh.position.set(PANEL_W / 2 - CLOSE_SIZE / 2 - 0.015, PANEL_H / 2 - CLOSE_SIZE / 2 - 0.015, 0.004);
 
-  ctx.fillStyle = 'rgba(10, 12, 30, 0.92)';
-  drawRoundRect(ctx, 0, 0, CANVAS_W, CANVAS_H, 24);
+const xrPanel = new THREE.Group();
+xrPanel.add(board.mesh, closeButton.mesh);
+xrPanel.visible = false;
+scene.add(xrPanel);
+
+function drawCloseButton(highlighted) {
+  const { ctx, texture } = closeButton;
+  ctx.clearRect(0, 0, 128, 128);
+  ctx.fillStyle = highlighted ? '#eef3ff' : 'rgba(140, 160, 210, 0.28)';
+  ctx.beginPath();
+  ctx.arc(64, 64, 56, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = highlighted ? '#07101f' : '#eef3ff';
+  ctx.lineWidth = 9;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(44, 44);
+  ctx.lineTo(84, 84);
+  ctx.moveTo(84, 44);
+  ctx.lineTo(44, 84);
+  ctx.stroke();
+  texture.needsUpdate = true;
+}
+drawCloseButton(false);
+
+function drawXRPanel(event) {
+  const { ctx, texture } = board;
+  const font = 'system-ui, -apple-system, sans-serif';
+  const headline = headlineOutcome(event);
+  const fit = (text, width) => {
+    let t = text;
+    while (t.length > 1 && ctx.measureText(t).width > width) t = `${t.slice(0, -2).trimEnd()}…`;
+    return t;
+  };
+  const text = (value, x, y, style, color, align = 'left', width = CANVAS_W - 72) => {
+    ctx.font = `${style} ${font}`;
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.fillText(fit(value, width), x, y);
+  };
+
+  ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = 'rgba(12, 18, 36, 0.96)';
+  ctx.beginPath();
+  ctx.roundRect(0, 0, CANVAS_W, CANVAS_H, 32);
   ctx.fill();
 
-  ctx.strokeStyle = 'rgba(80, 120, 255, 0.4)';
-  ctx.lineWidth = 2;
-  drawRoundRect(ctx, 1, 1, CANVAS_W - 2, CANVAS_H - 2, 24);
-  ctx.stroke();
+  text(event.title, 36, 62, '600 32px', '#eef3ff', 'left', CANVAS_W - 170);
+  text(formatPercent(headline.price), 36, 148, '700 76px', '#eef3ff');
+  const nameX = 36 + ctx.measureText(formatPercent(headline.price)).width + 24;
+  text(headline.name, nameX, 118, '500 26px', '#a3aec8', 'left', CANVAS_W - nameX - 36);
+  const change = formatChange(headline.change);
+  if (change) text(`${change} pts today`, nameX, 148, '600 24px', '#ffa04d');
 
-  ctx.fillStyle = '#e0e8ff';
-  ctx.font = 'bold 30px -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'alphabetic';
-  const title = event.title.length > 55 ? event.title.slice(0, 54) + '\u2026' : event.title;
-  ctx.fillText(title, 30, 50);
-
-  ctx.strokeStyle = 'rgba(80, 120, 255, 0.2)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(30, 68);
-  ctx.lineTo(CANVAS_W - 30, 68);
-  ctx.stroke();
-
-  const seen = new Map();
-  for (const o of event.outcomes) {
-    const existing = seen.get(o.name);
-    if (!existing || (o.price || 0) > (existing.price || 0)) seen.set(o.name, o);
-  }
-  const deduped = Array.from(seen.values())
-    .filter(o => o.price != null && o.price > 0.005)
-    .sort((a, b) => (b.price || 0) - (a.price || 0));
-  const shown = deduped.slice(0, 6);
-
-  let y = 100;
-  for (const outcome of shown) {
-    const pct = Math.round(outcome.price * 100);
-    const hue = Math.min(Math.max(outcome.price, 0), 1) * 120;
-
-    ctx.fillStyle = '#b0b8d0';
-    ctx.font = '22px -apple-system, sans-serif';
-    ctx.textAlign = 'left';
-    const name = outcome.name.length > 35 ? outcome.name.slice(0, 34) + '\u2026' : outcome.name;
-    ctx.fillText(name, 30, y);
-
-    const barY = y + 8;
-    const barW = CANVAS_W - 120;
-    ctx.fillStyle = 'rgba(255,255,255,0.06)';
-    ctx.fillRect(30, barY, barW, 18);
-
-    ctx.fillStyle = `hsl(${hue}, 70%, 50%)`;
-    ctx.fillRect(30, barY, barW * pct / 100, 18);
-
-    ctx.fillStyle = '#e0e8ff';
-    ctx.font = 'bold 22px -apple-system, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText(`${pct}%`, CANVAS_W - 30, y + 22);
-    ctx.textAlign = 'left';
-
-    y += 56;
+  const line = sparkline(event, CANVAS_W - 72, 90);
+  if (line) {
+    ctx.save();
+    ctx.translate(36, 176);
+    ctx.strokeStyle = 'rgba(160, 180, 230, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, 90);
+    ctx.lineTo(CANVAS_W - 72, 90);
+    ctx.stroke();
+    ctx.strokeStyle = '#6aabf1';
+    ctx.lineWidth = 4;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    line.points.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+    ctx.stroke();
+    ctx.restore();
+    text('Past 7 days', 36, 294, '400 20px', '#a3aec8');
   }
 
-  ctx.fillStyle = '#6070a0';
-  ctx.font = '18px -apple-system, sans-serif';
-  const vol24 = formatVolume(event.volume24hr);
-  const volTotal = formatVolume(event.totalVolume);
-  const timeLeft = event.endDate ? timeUntil(event.endDate) : 'No end date';
-  ctx.fillText(`Vol 24h: ${vol24}  \u00b7  Total: ${volTotal}  \u00b7  ${timeLeft}`, 30, CANVAS_H - 30);
+  const rows = event.binary ? [] : [...event.outcomes].sort((a, b) => b.price - a.price).slice(0, 5);
+  rows.forEach((outcome, i) => {
+    const y = 336 + i * 46;
+    text(outcome.name, 36, y, outcome === headline ? '600 24px' : '400 24px', '#eef3ff', 'left', 520);
+    text(formatPercent(outcome.price), CANVAS_W - 36, y, '600 24px', '#eef3ff', 'right');
+    ctx.fillStyle = 'rgba(160, 180, 230, 0.16)';
+    ctx.fillRect(36, y + 9, CANVAS_W - 72, 6);
+    ctx.fillStyle = `#${chanceColor(0.55).getHexString()}`;
+    ctx.fillRect(36, y + 9, (CANVAS_W - 72) * outcome.price, 6);
+  });
+
+  text(`24h ${formatVolume(event.volume24hr)}  ·  Total ${formatVolume(event.totalVolume)}  ·  ${timing(event)}`,
+    36, CANVAS_H - 28, '400 22px', '#a3aec8');
+  texture.needsUpdate = true;
 }
 
-function showVRDetail(eventId) {
-  const entry = getMarketMeshes().get(eventId);
-  if (!entry) return;
-
-  renderPanelCanvas(entry.event);
-  panelTexture.needsUpdate = true;
-
-  // Position 1.5m in front of XR camera
-  const xrCam = renderer.xr.getCamera();
-  xrCam.getWorldPosition(_camPos);
-  xrCam.getWorldDirection(_camDir);
-
-  vrDetailGroup.position.copy(_camPos).add(_camDir.multiplyScalar(1.5));
-  vrDetailGroup.lookAt(_camPos);
-  vrDetailGroup.visible = true;
+function showXRPanel(event) {
+  drawXRPanel(event);
+  const { position, direction } = getViewer();
+  xrPanel.position.copy(position).addScaledVector(direction, 1.5);
+  xrPanel.lookAt(position);
+  xrPanel.visible = true;
 }
 
-function hideVRDetail() {
-  vrDetailGroup.visible = false;
-}
+// ---- Gaze (headset) ---------------------------------------------------------
 
-// ---- Gaze reticle (small dot showing where user is looking) -----------------
-
-const reticleMat = new THREE.MeshBasicMaterial({
-  color: 0xaabbff,
-  transparent: true,
-  opacity: 0.6,
-  depthTest: false,
-  depthWrite: false,
-});
-const reticleMesh = new THREE.Mesh(
-  new THREE.RingGeometry(0.006, 0.012, 24),
-  reticleMat,
+const RETICLE_DISTANCE = 3; // when looking at nothing
+const reticle = new THREE.Mesh(
+  new THREE.RingGeometry(0.006, 0.011, 32),
+  new THREE.MeshBasicMaterial({
+    color: 0xeef3ff, transparent: true, opacity: 0.8, depthTest: false, depthWrite: false, toneMapped: false, fog: false,
+  }),
 );
-reticleMesh.visible = false;
-scene.add(reticleMesh);
+reticle.renderOrder = 12;
+reticle.visible = false;
+scene.add(reticle);
 
-const RETICLE_DEFAULT_DIST = 5; // meters ahead when not hitting anything
-const _reticlePos = new THREE.Vector3();
-
-// ---- Gaze hover (XR camera forward direction) -------------------------------
-
-const HOVER_SCALE_MULT = 1.15;
-const HOVER_EMISSIVE_BOOST = 0.3;
-let gazedSphere = null;
+let closeHighlighted = false;
 
 function updateGaze() {
-  const xrCam = renderer.xr.getCamera();
-  xrCam.getWorldPosition(_camPos);
-  xrCam.getWorldDirection(_camDir);
-  raycaster.set(_camPos, _camDir);
-
-  const hits = raycaster.intersectObjects(getMeshList(), false);
-  const hitObj = hits.length > 0 ? hits[0] : null;
-  const newGazedSphere = hitObj ? hitObj.object : null;
-
-  // Sphere hover
-  if (gazedSphere && gazedSphere !== newGazedSphere) {
-    gazedSphere._hovered = false;
+  const { position, direction } = getViewer();
+  const target = alongRay(position, direction);
+  setHovered(target.id ?? null, target.category);
+  if (closeHighlighted !== (target.type === 'close')) {
+    closeHighlighted = !closeHighlighted;
+    drawCloseButton(closeHighlighted);
   }
-  if (newGazedSphere) {
-    newGazedSphere._hovered = true;
-    gazedSphere = newGazedSphere;
-  } else if (gazedSphere) {
-    gazedSphere._hovered = false;
-    gazedSphere = null;
-  }
-
-  // Position gaze reticle
-  if (hitObj) {
-    _reticlePos.copy(hitObj.point);
-    // Nudge toward camera to sit on surface
-    _reticlePos.addScaledVector(_camDir, -0.01);
-  } else {
-    _reticlePos.copy(_camPos).addScaledVector(_camDir, RETICLE_DEFAULT_DIST);
-  }
-  reticleMesh.position.copy(_reticlePos);
-  reticleMesh.lookAt(_camPos);
-  reticleMesh.visible = true;
+  if (target.point) reticle.position.copy(target.point).addScaledVector(direction, -0.01);
+  else reticle.position.copy(position).addScaledVector(direction, RETICLE_DISTANCE);
+  // Constant apparent size, near or far
+  reticle.scale.setScalar(Math.max(reticle.position.distanceTo(position), 0.5));
+  reticle.lookAt(position);
+  reticle.visible = true;
 }
 
-// ---- Pinch select (gaze + pinch) --------------------------------------------
-// On any controller selectstart, check what gaze is pointed at:
-//   - close button → dismiss panel
-//   - sphere → show panel for that sphere
+// ---- Pinch select -----------------------------------------------------------
 
-for (let i = 0; i < 4; i++) {
-  controllers[i].addEventListener('selectstart', () => {
-    // Skip selection when both hands are pinching (zoom/rotate gesture)
-    if (pinchState.hands[0].pinching && pinchState.hands[1].pinching) return;
+const rayOrigin = new THREE.Vector3();
+const rayDirection = new THREE.Vector3();
 
-    // Use gaze direction for all selection
-    const xrCam = renderer.xr.getCamera();
-    xrCam.getWorldPosition(_camPos);
-    xrCam.getWorldDirection(_camDir);
-    raycaster.set(_camPos, _camDir);
+function onPinch(controller, inputSource) {
+  // Skip selection when both hands are pinching (move/rotate gesture)
+  if (pinchState.hands[0].pinching && pinchState.hands[1].pinching) return;
 
-    // Gazing at a sphere → open/switch panel
-    if (gazedSphere) {
-      showVRDetail(gazedSphere.userData.eventId);
-    } else if (vrDetailGroup.visible) {
-      // Pinch in empty space (no sphere) → close panel
-      hideVRDetail();
-    }
-  });
+  const { position, direction } = getViewer();
+  let target = alongRay(position, direction);
+  if (inputSource?.targetRayMode === 'transient-pointer') {
+    // The headset tells us where the eyes were at the pinch: better than where the head points.
+    controller.updateMatrixWorld(true);
+    rayOrigin.setFromMatrixPosition(controller.matrixWorld);
+    rayDirection.set(0, 0, -1).transformDirection(controller.matrixWorld);
+    target = alongRay(rayOrigin, rayDirection);
+  }
+
+  activate(target);
+}
+
+for (const controller of controllers) {
+  controller.addEventListener('selectstart', (e) => onPinch(controller, e.data));
 }
 
 // ---- Two-Hand Pinch Zoom/Rotate ---------------------------------------------
@@ -443,7 +486,8 @@ function updatePinchGestures() {
     const thumbJoint = hand.joints['thumb-tip'];
     const indexJoint = hand.joints['index-finger-tip'];
 
-    if (thumbJoint && indexJoint) {
+    // A hand that is out of sight keeps its last pose, so check that it is being tracked
+    if (hand.visible && thumbJoint?.visible && indexJoint?.visible) {
       _thumbPos.setFromMatrixPosition(thumbJoint.matrixWorld);
       _indexPos.setFromMatrixPosition(indexJoint.matrixWorld);
       const dist = _thumbPos.distanceTo(_indexPos);
@@ -515,39 +559,21 @@ function updatePinchGestures() {
   }
 }
 
-// ---- Per-Frame Tick (called from main.js after tickVisualization) ------------
+// ---- Per-frame tick (called from main.js after tickVisualization) ------------
 
 export function tickInteraction() {
   if (!renderer.xr.isPresenting) {
-    reticleMesh.visible = false;
+    reticle.visible = false;
+    if (pointerMoved && !pressedAt) {
+      pointerMoved = false;
+      const target = underPointer();
+      setHovered(target.id ?? null, target.category);
+      renderer.domElement.style.cursor = target.type === 'nothing' ? '' : 'pointer';
+    }
     return;
   }
 
-  // Gaze-based hover
   updateGaze();
-
-  // Boost emissive in VR to compensate for no bloom post-processing,
-  // and apply hover highlight on gazed sphere
-  const VR_EMISSIVE_BOOST = 1.8;
-  for (const [, entry] of getMarketMeshes()) {
-    const base = entry.baseEmissive || 0.4;
-    if (entry.sphere._hovered) {
-      entry.sphere.scale.setScalar(entry.targetRadius * HOVER_SCALE_MULT);
-      entry.sphere.material.emissiveIntensity = (base + HOVER_EMISSIVE_BOOST) * VR_EMISSIVE_BOOST;
-    } else {
-      entry.sphere.material.emissiveIntensity = base * VR_EMISSIVE_BOOST;
-    }
-  }
-
-  // Two-hand pinch zoom/rotate
   updatePinchGestures();
-
-  // Billboard VR detail panel
-  if (vrDetailGroup.visible) {
-    const xrCam = renderer.xr.getCamera();
-    xrCam.getWorldPosition(_camPos);
-    vrDetailGroup.lookAt(_camPos);
-  }
+  if (xrPanel.visible) xrPanel.lookAt(getViewer().position);
 }
-
-export { hideHTMLDetail as hideDetail };
