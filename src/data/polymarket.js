@@ -11,16 +11,19 @@
 // ---------------------------------------------------------------------------
 
 // Whole-tag matches only. Substring matching puts "Ukraine" in tech, because of "ai".
+// The colors are for titles, always next to the written name: eight can't all be told
+// apart with every kind of color vision. They stay clear of the blue of the odds and
+// the orange of movement.
 export const CATEGORIES = [
-  { key: 'politics', label: 'Politics', tags: ['politics', 'elections', 'us election', 'world elections', 'global elections', 'trump', 'trump cabinet', 'congress', 'primaries', 'mentions'] },
-  { key: 'world',    label: 'World',    tags: ['geopolitics', 'world', 'middle east', 'military strikes', 'iran', 'israel', 'ukraine', 'russia', 'china', 'venezuela', 'cuba', 'nato', 'europe'] },
-  { key: 'sports',   label: 'Sports',   tags: ['sports', 'games', 'nfl', 'nba', 'mlb', 'nhl', 'mls', 'cfb', 'soccer', 'football', 'basketball', 'boxing', 'ufc', 'tennis', 'golf', 'esports', 'cricket', 'formula 1'] },
-  { key: 'crypto',   label: 'Crypto',   tags: ['crypto', 'crypto prices', 'bitcoin', 'ethereum', 'solana', 'xrp', 'token launch', 'fdv', 'pre-market'] },
-  { key: 'finance',  label: 'Finance',  tags: ['finance', 'fed', 'fomc', 'fed rates', 'stocks', 'earnings', 'ipos', 'commodities', 'economy', 'business'] },
-  { key: 'tech',     label: 'Tech',     tags: ['tech', 'big tech', 'ai', 'openai', 'nvidia'] },
-  { key: 'science',  label: 'Science',  tags: ['science', 'weather', 'climate', 'climate & weather', 'climate & science', 'space', 'aliens', 'health'] },
-  { key: 'culture',  label: 'Culture',  tags: ['culture', 'pop culture', 'movies', 'music', 'awards', 'celebrities', 'gaming', 'tweet markets', 'christmas'] },
-  { key: 'other',    label: 'Other',    tags: [] },
+  { key: 'politics', label: 'Politics', color: '#ff748b', tags: ['politics', 'elections', 'us election', 'world elections', 'global elections', 'trump', 'trump cabinet', 'congress', 'primaries', 'mentions'] },
+  { key: 'world',    label: 'World',    color: '#4cc8bb', tags: ['geopolitics', 'world', 'middle east', 'military strikes', 'iran', 'israel', 'ukraine', 'russia', 'china', 'venezuela', 'cuba', 'nato', 'europe'] },
+  { key: 'sports',   label: 'Sports',   color: '#39fd9e', tags: ['sports', 'games', 'nfl', 'nba', 'mlb', 'nhl', 'mls', 'cfb', 'soccer', 'football', 'basketball', 'boxing', 'ufc', 'tennis', 'golf', 'esports', 'cricket', 'formula 1'] },
+  { key: 'crypto',   label: 'Crypto',   color: '#e3df41', tags: ['crypto', 'crypto prices', 'bitcoin', 'ethereum', 'solana', 'xrp', 'token launch', 'fdv', 'pre-market'] },
+  { key: 'finance',  label: 'Finance',  color: '#b0a11b', tags: ['finance', 'fed', 'fomc', 'fed rates', 'stocks', 'earnings', 'ipos', 'commodities', 'economy', 'business'] },
+  { key: 'tech',     label: 'Tech',     color: '#d06fed', tags: ['tech', 'big tech', 'ai', 'openai', 'nvidia'] },
+  { key: 'science',  label: 'Science',  color: '#a0f2f4', tags: ['science', 'weather', 'climate', 'climate & weather', 'climate & science', 'space', 'aliens', 'health'] },
+  { key: 'culture',  label: 'Culture',  color: '#e8aced', tags: ['culture', 'pop culture', 'movies', 'music', 'awards', 'celebrities', 'gaming', 'tweet markets', 'christmas'] },
+  { key: 'other',    label: 'Other',    color: '#a3aec8', tags: [] },
 ];
 
 // These describe the subject outright, so they win wherever they sit in the tag list.
@@ -145,6 +148,7 @@ export function normalizeEvent(raw) {
     title: raw.title || '',
     slug: raw.slug || '',
     category: classifyTags(raw.tags),
+    picture: raw.icon || raw.image || null,
     volume24hr: sum('volume24hr'),
     totalVolume: sum('volume'),
     endDate: toDate(raw.endDate),

@@ -48,6 +48,7 @@ scene.add(keyLight);
 // ---- Backdrop (hidden when you can see your own room) -------------------------
 
 const backdrop = new THREE.Group();
+backdrop.renderOrder = -1; // see-through things don't sort by themselves: this goes behind all of them
 scene.add(backdrop);
 
 const grid = new THREE.GridHelper(160, 80, 0x2a3a66, 0x1a2444);

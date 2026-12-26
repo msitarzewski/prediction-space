@@ -118,12 +118,13 @@ function renderCategories() {
   // Rebuilding would take the keyboard focus away, so only do it when they differ
   const shown = [...$('categories').children].map((chip) => chip.dataset.category).join();
   if (shown === options.map(({ key }) => key ?? '').join()) return;
-  $('categories').replaceChildren(...options.map(({ key, label }) => {
+  $('categories').replaceChildren(...options.map(({ key, label, color }) => {
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'chip';
     chip.textContent = label;
     chip.dataset.category = key ?? '';
+    if (color) chip.style.setProperty('--section', color);
     chip.setAttribute('aria-pressed', String(category === key));
     return chip;
   }));

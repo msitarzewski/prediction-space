@@ -33,12 +33,13 @@ class FakeSocket {
   }
 }
 
-async function setup(t, getJSON) {
+async function setup(t, getJSON, getPicture) {
   FakeSocket.open.length = 0;
   const requests = [];
   const feed = new Feed({
     WebSocketClass: FakeSocket,
     log: { error() {} },
+    getPicture,
     getJSON: async (url) => {
       requests.push(url);
       if (getJSON) return getJSON(url);
@@ -47,7 +48,8 @@ async function setup(t, getJSON) {
       return url.includes('end_date_min') ? [rawEvent(2, 0.6), rawEvent(1, 0.4)] : [rawEvent(1, 0.4)];
     },
   });
-  const server = createServer(feed).listen(0);
+  // Only here: on every address, another program can take the same port on 127.0.0.1 and answer instead.
+  const server = createServer(feed).listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { feed.stop(); server.closeAllConnections(); server.close(); });
   return { feed, requests, base: `http://127.0.0.1:${server.address().port}` };
@@ -245,9 +247,73 @@ test('limits count an IPv6 network as one visitor', () => {
   assert.equal(network('192.0.2.1'), '192.0.2.1');
 });
 
+test('a change over the past day that Polymarket leaves out comes from the history', async (t) => {
+  const ago = (hours, price) => ({ timestamp: Math.floor(Date.now() / 1000) - hours * 3600, price });
+  const without = (id) => { const raw = rawEvent(id, 0.9); delete raw.markets[0].oneDayPriceChange; return raw; };
+  const { base, feed } = await setup(t, async (url) => {
+    if (url.includes('as_of')) return { data: [] };
+    if (url.includes('prices-history')) return { data: url.includes('t1') ? [ago(200, 0.1), ago(30, 0.6), ago(2, 0.8)] : [ago(5, 0.5)] };
+    return [without(1), without(2), { ...rawEvent(3, 0.9), markets: [{ ...rawEvent(3, 0.9).markets[0], oneDayPriceChange: 0.02 }] }];
+  });
+  const changes = async () => (await (await fetch(`${base}/api/snapshot`)).json()).events.map((e) => e.outcomes[0].change?.toFixed(2));
+  assert.deepEqual(await changes(), [undefined, undefined, '0.02']);
+  await (await fetch(`${base}/api/history`)).json();
+  const expected = ['0.30', undefined, '0.02']; // the second is younger than a day, the third was given
+  assert.deepEqual(await changes(), expected);
+  await feed.refresh();
+  assert.deepEqual(await changes(), expected, 'and it survives the next snapshot');
+});
+
 test('hourly history carries the last price forward', () => {
   const points = [{ timestamp: 3600, price: 0.2 }, { timestamp: 9000, price: 0.4567 }];
   assert.deepEqual(resampleHourly(points, 0, 4), [null, 0.2, 0.2, 0.457, 0.457]);
+});
+
+// ---- Pictures ---------------------------------------------------------------
+
+const STORAGE = 'https://polymarket-upload.s3.us-east-2.amazonaws.com';
+const withPicture = (id, icon) => ({ ...rawEvent(id, 0.4), icon });
+
+test('market pictures are passed on, small ones first, and fetched once', async (t) => {
+  const asked = [];
+  const { base } = await setup(t, async () => [withPicture(1, `${STORAGE}/a+b.png`), withPicture(2, `${STORAGE}/c.jpg`)], async (url) => {
+    asked.push(url);
+    if (url.includes('c.jpg') && url.includes('_next')) throw new Error('resizer is gone');
+    return { type: 'image/webp', body: Buffer.from(url) };
+  });
+  const { events } = await (await fetch(`${base}/api/snapshot`)).json();
+  assert.match(events[0].picture, /^\/pictures\/[0-9a-f]{16}$/, 'visitors never see the address it comes from');
+
+  const [small, original] = await Promise.all(events.map((e) => fetch(base + e.picture)));
+  assert.equal(small.headers.get('content-type'), 'image/webp');
+  assert.equal(small.headers.get('x-content-type-options'), 'nosniff');
+  assert.ok((await small.text()).endsWith(encodeURIComponent(`${STORAGE}/a+b.png`)));
+  assert.equal(await original.text(), `${STORAGE}/c.jpg`, 'falls back to the original');
+  await (await fetch(base + events[0].picture)).text();
+  assert.equal(asked.length, 3);
+});
+
+test('only pictures of the markets on the wall, from their own storage, are passed on', async (t) => {
+  const elsewhere = ['http://169.254.169.254/latest', 'https://example.com/x.png', `${STORAGE}.example.com/x.png`,
+    STORAGE.replace('https', 'http'), 'file:///etc/passwd', 'not an address', ''];
+  const { base } = await setup(t, async () => elsewhere.map((url, i) => withPicture(i + 1, url)), async () => assert.fail('nothing to fetch'));
+  const { events } = await (await fetch(`${base}/api/snapshot`)).json();
+  assert.deepEqual(events.map((e) => e.picture), elsewhere.map(() => null));
+  for (const path of ['/pictures/0123456789abcdef', '/pictures/', '/pictures/../server.js', `/pictures/${encodeURIComponent(STORAGE)}`]) {
+    assert.equal(await rawStatus(base, path), 404, path);
+  }
+});
+
+test('a picture that fails is a 404, and is not hammered', async (t) => {
+  let asked = 0;
+  const { base, feed } = await setup(t, async () => [withPicture(1, `${STORAGE}/a.png`)], async () => { asked++; throw new Error('down'); });
+  const { events: [{ picture }] } = await (await fetch(`${base}/api/snapshot`)).json();
+  assert.equal((await fetch(base + picture)).status, 404);
+  assert.equal((await fetch(base + picture)).status, 404);
+  assert.equal(asked, 2, 'the small one and the original, once each');
+  await feed.refresh();
+  assert.equal((await fetch(base + picture)).status, 404);
+  assert.equal(asked, 2, 'a new snapshot does not start over');
 });
 
 // ---- Files ------------------------------------------------------------------

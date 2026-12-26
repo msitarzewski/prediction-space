@@ -5,16 +5,20 @@
  *   - Gamma API         → which events exist, volumes, outcomes (every 2 minutes)
  *   - Market WebSocket  → live order book prices (batched to one message a second)
  *   - Data API          → hourly price history for the past week
+ *   - Picture storage   → the picture of each market
  *
  * It only talks to Polymarket while somebody is watching.
  */
 
+import { createHash } from 'node:crypto';
 import { setTimeout as setTimeoutAsync } from 'node:timers/promises';
 import { normalizeEvent, headlineOutcome, bookPrice } from './src/data/polymarket.js';
 
 const GAMMA = 'https://gamma-api.polymarket.com/events';
 const HISTORY = 'https://data-api.polymarket.com/v2/prices-history';
 const MARKET_WS = 'wss://ws-subscriptions-clob.polymarket.com/ws/market';
+const PICTURE_HOST = 'polymarket-upload.s3.us-east-2.amazonaws.com';
+const PICTURE_RESIZER = 'https://polymarket.com/_next/image?w=256&q=75&url=';
 
 const SNAPSHOT_MS = 120_000;
 const RETRY_MS = 5_000;       // after a failed snapshot, doubling up to SNAPSHOT_MS
@@ -35,11 +39,38 @@ const ENDING_LIMIT = 18;
 const LIVE_OUTCOMES = 4;      // outcomes per event followed live, besides the headline
 const MIN_MOVE = 0.0005;
 const MAX_BUFFERED = 1_000_000;
+const PICTURE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const PICTURE_MAX_BYTES = 4_000_000;
+const PICTURE_RETRY_MS = 60_000;
 
 async function fetchJSON(url) {
   const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
   if (!res.ok) throw new Error(`${new URL(url).host} answered ${res.status}`);
   return res.json();
+}
+
+async function fetchPicture(url) {
+  const res = await fetch(url, {
+    headers: { Accept: 'image/webp,image/png,image/jpeg' }, redirect: 'error', signal: AbortSignal.timeout(15_000),
+  });
+  const type = res.headers.get('content-type')?.split(';')[0];
+  if (!res.ok || !PICTURE_TYPES.has(type)) throw new Error(`${new URL(url).host} answered ${res.status} ${type}`);
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of res.body) {
+    size += chunk.length;
+    if (size > PICTURE_MAX_BYTES) throw new Error('picture too large');
+    chunks.push(chunk);
+  }
+  return { type, body: Buffer.concat(chunks) };
+}
+
+/** What visitors know a picture by. Only a picture from Polymarket's own storage gets one. */
+function pictureKey(source) {
+  if (!source || !URL.canParse(source)) return null;
+  const { protocol, host } = new URL(source);
+  if (protocol !== 'https:' || host !== PICTURE_HOST) return null;
+  return createHash('sha256').update(source).digest('hex').slice(0, 16);
 }
 
 const num = (v) => {
@@ -70,8 +101,9 @@ export function resampleHourly(points, t0, hours = HISTORY_HOURS) {
 }
 
 export class Feed {
-  constructor({ getJSON = fetchJSON, WebSocketClass = globalThis.WebSocket, log = console } = {}) {
+  constructor({ getJSON = fetchJSON, getPicture = fetchPicture, WebSocketClass = globalThis.WebSocket, log = console } = {}) {
     this.getJSON = getJSON;
+    this.getPicture = getPicture;
     this.WebSocketClass = WebSocketClass;
     this.log = log;
 
@@ -98,6 +130,8 @@ export class Feed {
 
     this._history = new Map();    // outcome key -> { at, points }
     this._historyLoad = null;
+
+    this._pictures = new Map();   // key -> { source, load, failedAt }
   }
 
   // ---- Snapshot -------------------------------------------------------------
@@ -112,6 +146,7 @@ export class Feed {
       stale: Date.now() - this.updatedAt > STALE_MS,
       events: this.events.map((event) => ({
         ...event,
+        picture: pictureKey(event.picture) && `/pictures/${pictureKey(event.picture)}`,
         outcomes: event.outcomes.map(({ token, ...outcome }) => outcome),
       })),
     };
@@ -147,6 +182,9 @@ export class Feed {
     this.updatedAt = now;
     this._outcomes = new Map(this.events.flatMap((e) => e.outcomes.map((o) => [o.key, o])));
     this._pending.clear();
+    this._fillChanges();
+    this._pictures = new Map(this.events.map((e) => [pictureKey(e.picture), e.picture]).filter(([key]) => key)
+      .map(([key, source]) => [key, this._pictures.get(key) ?? { source, load: null, failedAt: 0 }]));
     this._follow();
     // The order book is ahead of the events API, so don't step back to its price.
     for (const book of this._books.values()) {
@@ -407,6 +445,47 @@ export class Feed {
       }
     };
     await Promise.all(Array.from({ length: HISTORY_PARALLEL }, worker));
+    this._fillChanges();
     if (failed > 0) this.log.error(`Price history: ${failed} of ${current.size} requests failed`);
+  }
+
+  /** Polymarket leaves the change over the past day out for some markets; the history has it. */
+  _fillChanges() {
+    const dayAgo = Date.now() / 1000 - 24 * HOUR;
+    for (const event of this.events) {
+      const outcome = headlineOutcome(event);
+      if (outcome.change !== null || outcome.price === null) continue;
+      const then = this._history.get(outcome.key)?.points.findLast((p) => p.timestamp <= dayAgo);
+      if (then) outcome.change = outcome.price - then.price;
+    }
+  }
+
+  // ---- Pictures -------------------------------------------------------------
+
+  /**
+   * The picture of a market on the wall as { type, body }, or null. They are passed on
+   * from here because Polymarket's storage doesn't let other sites use them in 3D.
+   */
+  async picture(key) {
+    const entry = this._pictures.get(key);
+    if (!entry || Date.now() - entry.failedAt < PICTURE_RETRY_MS) return null;
+    entry.load ??= this._loadPicture(entry.source);
+    try {
+      return await entry.load;
+    } catch (err) {
+      if (entry.load) this.log.error('Picture failed:', err.message);
+      entry.load = null;
+      entry.failedAt = Date.now();
+      return null;
+    }
+  }
+
+  /** Originals can be over a megabyte, so ask for Polymarket's own small version first. */
+  async _loadPicture(source) {
+    try {
+      return await this.getPicture(PICTURE_RESIZER + encodeURIComponent(source));
+    } catch {
+      return this.getPicture(source);
+    }
   }
 }

@@ -10,7 +10,7 @@
  */
 
 const TITLE_WIDTH = 2.9;
-const TITLE_HEIGHT = 1.0;
+const TITLE_HEIGHT = 1.2;       // with the badge that hangs below the ring
 const ORB_MARGIN = 1.3;       // the probability ring extends past the orb
 const HEADING_HEIGHT = 0.9;
 const HEADING_WIDTH = 4.4;
