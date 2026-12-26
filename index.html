@@ -82,6 +82,7 @@
     #search::placeholder { color: var(--muted); }
     #categories { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip { padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+    .chip[style]::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--section); vertical-align: 1px; }
     .chip:hover { color: var(--ink); }
     .chip[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #07101f; }
     .list-head { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 13px; }
@@ -109,8 +110,6 @@
     #legend summary { cursor: pointer; }
     #legend dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; padding-top: 10px; }
     #legend dt { color: var(--ink); }
-    .ramp { height: 8px; border-radius: 4px; background: linear-gradient(90deg in oklab, #0e3d7e, #1757ac, #2370cd, #338ced, #6aabf1, #9dc8f7, #cce3fd); }
-    .ramp-ends { display: flex; justify-content: space-between; }
 
     /* Detail */
     #detail-panel { top: 12px; right: 12px; width: 380px; max-height: calc(100dvh - 24px); overflow-y: auto; padding: 20px; z-index: 4; scrollbar-width: thin; scrollbar-color: #2a3a66 transparent; }
@@ -215,11 +214,12 @@
     <details id="legend">
       <summary>How to read the space</summary>
       <dl>
-        <dt>Color, ring</dt><dd><div class="ramp"></div><div class="ramp-ends"><span>Unlikely</span><span>Near certain</span></div></dd>
+        <dt>Ring</dt><dd>The chance: the fuller and paler, the more likely</dd>
         <dt>Size</dt><dd>Traded in the last 24 hours</dd>
         <dt>Distance</dt><dd>Closer resolves sooner</dd>
         <dt>Orange</dt><dd>Movement: ripples are live price changes, arrows are points gained or lost today</dd>
-        <dt>Titles</dt><dd>Pick a section's title to bring it to the front, and again to put it back</dd>
+        <dt>Title color</dt><dd>Its section, as in the buttons above the list</dd>
+        <dt>Sections</dt><dd>Pick a section's name to bring it to the front, and again to put it back</dd>
       </dl>
     </details>
   </section>

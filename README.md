@@ -8,17 +8,17 @@ Live prediction markets from [Polymarket](https://polymarket.com) as a space you
 
 ## How to Read It
 
-Each orb is one market.
+Each glass marble is one market, with the market's picture inside.
 
 | What you see | What it means |
 |---|---|
-| **Number and ring** | The chance the market gives, right now |
-| **Color** | The same chance: dark blue is unlikely, pale blue is near certain |
+| **Ring and number** | The chance the market gives, right now. The ring gets paler as it fills |
 | **Size** | How much was traded in the last 24 hours |
-| **Distance** | Time left: the closer an orb, the sooner it resolves |
+| **Distance** | Time left: the closer a marble, the sooner it resolves |
 | **Orange** | Movement: a ripple is a live price change, an arrow is the points gained or lost today |
+| **Title color** | The section it belongs to, such as POLITICS or CRYPTO |
 
-Blue always means odds and orange always means movement, so nothing depends on telling red from green.
+A blue ring always means odds and orange always means movement, so nothing depends on telling red from green. The colors of the sections only repeat what is written above each one.
 
 A market with many outcomes shows the least likely one that is still above 50%, or the front-runner if none is. The name under the title says which. For "Bitcoin above ___", that is the highest price it is still expected to clear, not the lowest rung of the ladder.
 
@@ -37,7 +37,7 @@ Choose **Enter VR**, or **Place in my room** where the headset can show your sur
 
 | Gesture | Action |
 |---|---|
-| **Look at an orb and pinch** (or pull the trigger) | Opens its panel |
+| **Look at a marble and pinch** (or pull the trigger) | Opens its panel |
 | **Look at a section's title and pinch** | Brings the section nearer, right where you are looking |
 | **Pinch the ✕, or look away and pinch** | Closes the panel; with none open, puts the section back |
 | **Two-hand pinch: spread / contract** | Moves the space nearer / farther |
@@ -56,6 +56,7 @@ npm test
 | Variable | Default | |
 |---|---|---|
 | `PORT` | `8003` | Port to listen on |
+| `HOST` | every address | Address to listen on. `127.0.0.1` keeps it to this machine, for when a proxy is in front |
 | `ALLOWED_ORIGIN` | `*` | Which site may call the API from a browser |
 
 Headsets only offer WebXR over HTTPS, so put it behind a reverse proxy such as Caddy or nginx. `/api/stream` is a long-lived response: the proxy must not buffer it. Rate limits count visitors by `CF-Connecting-IP`, then `X-Forwarded-For`, so visitors should only be able to reach the server through your proxy.
@@ -64,20 +65,22 @@ Headsets only offer WebXR over HTTPS, so put it behind a reverse proxy such as C
 
 ```
 Polymarket ──▶ feed.js ──▶ server.js ──▶ polymarket.js ──▶ visualization.js, ui.js
- events         one shared    HTTP and       MarketFeed        orbs and list
+ events         one shared    HTTP and       MarketFeed        marbles and list
  live prices    copy          event stream   in the browser
  history
+ pictures
 ```
 
 ```
-server.js             HTTP: page, scripts, API, rate limits
+server.js             HTTP: page, scripts, pictures, API, rate limits
 feed.js               The one connection to Polymarket, shared by every visitor
 index.html            Page, styles, import map
 src/
   main.js             Connects the feed to the scene and the interface
   scene.js            Renderer, camera, effects, WebXR sessions
   layout.js           Where every market goes (pure math)
-  visualization.js    Orbs, rings, titles, ripples, rewinding
+  visualization.js    Marbles, titles, ripples, rewinding
+  glass.js            What a marble and its ring look like (shaders), and its picture
   interaction.js      Pointer, gaze and pinch, detail panels
   ui.js               List, search, filters, timeline, links
   data/polymarket.js  Market rules and formatting, used by server and browser alike
@@ -88,13 +91,16 @@ test/                 node --test
 
 **Nothing covers anything.** `layout.js` packs the markets into one cluster per category with room for every title, tries fifteen arrangements for the shape of your screen, and keeps the one in use unless another is clearly better. Depth runs along your line of sight, so it adds parallax without pushing one market in front of another.
 
-**Rewind.** History is hourly for the past week. An orb with no number did not exist yet at that hour.
+**Glass.** Each marble bends the light that enters it, for each eye separately in a headset, so the picture swells in the middle and curls up at the edge like the real thing. Polymarket's storage doesn't let other sites use its pictures in 3D, so the server passes them on: only those of the markets on the wall, only from that storage, and in Polymarket's own small size when it can get it.
+
+**Rewind.** History is hourly for the past week. A marble without a number did not exist yet at that hour.
 
 | Endpoint | |
 |---|---|
 | `GET /api/stream` | Server-sent events: `snapshot`, then `prices` |
 | `GET /api/snapshot` | Every market as JSON |
 | `GET /api/history` | Hourly prices for the past week |
+| `GET /pictures/…` | The picture of a market, at the address the snapshot gives |
 
 ## Tech
 

@@ -2,11 +2,12 @@
  * Visualization
  *
  * Draws every market as an orb you can read without a legend:
- *   number + ring   chance of the headline outcome
- *   blue            the same chance, dark (unlikely) to pale (near certain)
+ *   picture         what it is about, inside a glass marble
+ *   ring + number   chance of the headline outcome; the ring also turns paler as it fills
  *   size            24-hour volume
  *   distance        time to resolution, sooner is closer
  *   orange          movement: a ripple when it trades, an arrow for the day's change
+ *   title color     the section it belongs to
  *
  * One category at a time can be brought to the front, with the rest dimmed behind it.
  */
@@ -16,6 +17,7 @@ import { scene, camera, getViewer, viewAspect, frameWall, reducedMotion } from '
 import {
   packWall, depthFor, depthInFront, depthBehind, placeFlat, placeAround, marketBox, headingBox, overlaps,
 } from './layout.js';
+import { getPicture, keepPictures, marbleMaterial, ringMaterial } from './glass.js';
 import { CATEGORIES, headlineOutcome, formatPercent, formatChange } from './data/polymarket.js';
 
 // ---- Constants --------------------------------------------------------------
@@ -23,6 +25,10 @@ import { CATEGORIES, headlineOutcome, formatPercent, formatChange } from './data
 const MIN_RADIUS = 0.55;
 const MAX_RADIUS = 1.3;
 const FACE_SCALE = 1.3;       // the probability ring sits just outside the orb
+const TITLE_DROP = 0.2;       // room for the badge between the ring and the title
+const RING_WIDTH = 0.05;
+const RING_WIDTH_SELECTED = 0.085;
+const BADGE_PIXELS = [296, 112]; // wide enough for ">99%"
 const LABEL_WIDTH = 2.9;
 const HEADING_WIDTH = 4.4;
 const FRONT_DEPTH = 3;        // where a section brought to the front stands on a screen
@@ -34,9 +40,11 @@ const RAMP = ['#0e3d7e', '#1757ac', '#2370cd', '#338ced', '#6aabf1', '#9dc8f7', 
   .map((hex) => new THREE.Color(hex));
 const UNKNOWN = new THREE.Color('#2a3042');
 const INK = '#eef3ff';
-const INK_DARK = '#07101f';
 const INK_MUTED = '#a3aec8';
 const MOVEMENT = '#ffa04d';
+const BADGE = '#0b1430';
+const TRACK = new THREE.Color('#1b478f');
+const TRACK_SELECTED = new THREE.Color('#3f73c4');
 const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 
 // In a headset the wall wraps part of the way around you: about 150 degrees, so
@@ -99,6 +107,12 @@ function shownPrice(event) {
 // headset they would twist against the orbs with every head turn.
 const planeGeometry = new THREE.PlaneGeometry(1, 1);
 
+const categoryColor = (key) => CATEGORIES.find((c) => c.key === key).color;
+// Softer for the many small titles than for the names of the sections themselves
+const titleColors = new Map(CATEGORIES.map(({ key, color }) => (
+  [key, `#${new THREE.Color(color).lerp(new THREE.Color(INK), 0.45).getHexString()}`]
+)));
+
 function plane(map, opacity = 1) {
   return new THREE.Mesh(planeGeometry, new THREE.MeshBasicMaterial({
     map, opacity, transparent: true, depthWrite: false, toneMapped: false, fog: false,
@@ -147,35 +161,22 @@ function ellipsize(ctx, text, maxWidth) {
   return `${text.slice(0, end).trimEnd()}…`;
 }
 
-/** Ring gauge around the orb, with the number in the middle. */
-function drawFace(entry, price) {
-  const { ctx } = entry.face;
-  const selected = entry.event.id === selectedId;
-  const s = ctx.canvas.width;
-  const c = s / 2;
-  const r = c - 9;
-  ctx.clearRect(0, 0, s, s);
-  ctx.lineCap = 'round';
-  ctx.lineWidth = selected ? 16 : 9;
-  ctx.strokeStyle = selected ? 'rgba(106, 171, 241, 0.6)' : 'rgba(160, 180, 230, 0.2)';
-  ctx.beginPath();
-  ctx.arc(c, c, r, 0, Math.PI * 2);
-  ctx.stroke();
-  if (price > 0) {
-    ctx.strokeStyle = INK;
-    ctx.beginPath();
-    ctx.arc(c, c, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(price, 1));
-    ctx.stroke();
-  }
-  ctx.fillStyle = price >= 0.42 ? INK_DARK : INK;
-  const text = formatPercent(price);
-  ctx.font = `700 70px ${FONT}`;
-  const fit = Math.min((s / FACE_SCALE) * 0.78 / ctx.measureText(text).width, 1); // ">99%" is a tight fit
-  ctx.font = `700 ${Math.floor(70 * fit)}px ${FONT}`;
+/** The chance as a number, on a badge at the foot of the ring. */
+function drawBadge(entry, percent) {
+  const { ctx } = entry.badge;
+  const { width, height } = ctx.canvas;
+  ctx.clearRect(0, 0, width, height);
+  ctx.font = `700 82px ${FONT}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, c, c + 4);
-  entry.face.mesh.material.map.needsUpdate = true;
+  const pill = ctx.measureText(percent).width + 52;
+  ctx.fillStyle = BADGE;
+  ctx.beginPath();
+  ctx.roundRect((width - pill) / 2, 4, pill, height - 8, (height - 8) / 2);
+  ctx.fill();
+  ctx.fillStyle = INK;
+  ctx.fillText(percent, width / 2, height / 2 + 5);
+  entry.badge.mesh.material.map.needsUpdate = true;
 }
 
 /** Title, then what the number refers to and how far it moved today. */
@@ -189,7 +190,7 @@ function drawLabel(entry) {
   ctx.textBaseline = 'top';
 
   ctx.font = `600 47px ${FONT}`;
-  ctx.fillStyle = INK;
+  ctx.fillStyle = titleColors.get(event.category);
   const lines = wrap(ctx, event.title, width - 8, 2);
   lines.forEach((line, i) => ctx.fillText(line, width / 2, i * 56));
 
@@ -242,25 +243,27 @@ function getHeading(category) {
 // ---- Entries ----------------------------------------------------------------
 
 function createEntry(event) {
-  const material = new THREE.MeshStandardMaterial({ metalness: 0, fog: false });
-  const sphere = new THREE.Mesh(orbGeometry, material);
+  const sphere = new THREE.Mesh(orbGeometry, marbleMaterial());
   sphere.scale.setScalar(0.001);
 
-  const face = canvasPlane(256, 256);
+  const ring = new THREE.Mesh(planeGeometry, ringMaterial());
+  const badge = canvasPlane(...BADGE_PIXELS);
   const label = canvasPlane(512, 174);
-  face.mesh.userData.eventId = event.id;
+  ring.userData.eventId = event.id;
+  badge.mesh.userData.eventId = event.id;
+  badge.mesh.renderOrder = 1; // always on top of the ring, also when you look up or down at it
   label.mesh.userData.eventId = event.id;
   const ripple = plane(rippleTexture, 0);
   ripple.visible = false;
 
   const billboard = new THREE.Group(); // turns to face the viewer
-  billboard.add(face.mesh, label.mesh, ripple);
+  billboard.add(sphere, ring, badge.mesh, label.mesh, ripple);
   const group = new THREE.Group();
-  group.add(sphere, billboard);
+  group.add(billboard);
   marketsGroup.add(group);
 
   return {
-    event, group, sphere, billboard, face, label, ripple,
+    event, group, sphere, billboard, ring, badge, label, ripple,
     radius: 0,
     grown: 0,                       // current radius, animated
     target: new THREE.Vector3(),
@@ -282,7 +285,8 @@ function removeEntry(id, entry) {
   marketsGroup.remove(entry.group);
   entry.sphere.material.dispose();
   entry.ripple.material.dispose();
-  disposePlane(entry.face);
+  entry.ring.material.dispose();
+  disposePlane(entry.badge);
   disposePlane(entry.label);
   entries.delete(id);
 }
@@ -341,7 +345,7 @@ function applyLayout() {
   const isCovered = (category, box) => category !== front && boxes.some((other) => overlaps(box, other));
   for (const [id, spot] of wall.positions) {
     const entry = entries.get(id);
-    entry.focus.copy(entry.target).y -= entry.targetScale * 0.53;
+    entry.focus.copy(entry.target).y -= entry.targetScale * (0.53 + TITLE_DROP / 2);
     entry.covered = isCovered(entry.event.category, marketBox(spot, entry.radius));
   }
   for (const heading of wall.headings) {
@@ -393,6 +397,7 @@ export function updateMarkets(events) {
     if (!entry.radius || Math.abs(radius - entry.radius) > 0.1) entry.radius = radius;
     entry.shownChange = null; // the title or headline may have changed: redraw
   }
+  keepPictures(events.map((e) => e.picture));
   applyLayout();
 }
 
@@ -427,10 +432,6 @@ export function getEntry(id) { return entries.get(id); }
 export function getMarketsGroup() { return marketsGroup; }
 
 export function setSelected(id) {
-  for (const changed of [selectedId, id]) {
-    const entry = entries.get(changed);
-    if (entry) entry.shownPercent = null; // redraw the ring
-  }
   selectedId = id;
 }
 
@@ -444,7 +445,7 @@ export function bringForward(category) {
 
 /** What a pointer can hit: the ring and title of every market in the current filter. */
 export function getTargets() {
-  return [...entries.values()].filter((e) => isVisible(e.event)).flatMap((e) => [e.face.mesh, e.label.mesh]);
+  return [...entries.values()].filter((e) => isVisible(e.event)).flatMap((e) => [e.ring, e.badge.mesh, e.label.mesh]);
 }
 
 export function getHeadingTargets() {
@@ -468,7 +469,6 @@ const targetScale = new THREE.Vector3();
 const turn = new THREE.Matrix4();
 const unturn = new THREE.Quaternion();
 const toViewer = new THREE.Vector3();
-const color = new THREE.Color();
 
 /** Turn a label to be read: square to the screen, or towards the eyes in a headset. */
 function faceViewer(object, position) {
@@ -486,7 +486,7 @@ export function tickVisualization(time, dt) {
   marketsGroup.worldToLocal(viewer.copy(getViewer().position));
 
   for (const [id, entry] of entries) {
-    const { event, group, sphere, billboard, face, label, ripple } = entry;
+    const { event, group, sphere, billboard, ring, badge, label, ripple } = entry;
 
     // Position, with a gentle float
     group.position.lerp(entry.target, move);
@@ -504,18 +504,24 @@ export function tickVisualization(time, dt) {
     const distance = toViewer.copy(viewer).sub(group.position).length() / group.scale.x;
     toViewer.normalize().applyQuaternion(unturn.copy(billboard.quaternion).invert());
     const clearance = (r * 1.03) / toViewer.z; // the further off-centre, the more the orb bulges past
-    face.mesh.position.copy(toViewer).multiplyScalar(clearance);
+    ring.position.copy(toViewer).multiplyScalar(clearance);
     // Being nearer must not make the ring look bigger than the space it was given
     const faceSize = r * FACE_SCALE * 2 * (1 - clearance / distance);
-    face.mesh.scale.setScalar(faceSize);
-    label.mesh.position.y = -r * FACE_SCALE - 0.58;
+    ring.scale.setScalar(faceSize);
+    badge.mesh.position.copy(ring.position);
+    badge.mesh.position.y -= faceSize * 0.45; // across the ring, which leaves the picture free
+    badge.mesh.position.z += 0.02;
+    const badgeSize = (0.38 + r * 0.18) / BADGE_PIXELS[1];
+    badge.mesh.scale.set(BADGE_PIXELS[0] * badgeSize, BADGE_PIXELS[1] * badgeSize, 1);
+    label.mesh.position.y = -r * FACE_SCALE - 0.58 - TITLE_DROP;
     label.mesh.scale.set(LABEL_WIDTH, LABEL_WIDTH * (174 / 512), 1);
 
     // Fade back whatever the filter leaves out
     entry.shown += ((isVisible(event) ? 1 : 0) - entry.shown) * move;
     entry.legible += ((entry.covered ? 0 : 1) - entry.legible) * move;
     const opacity = (0.07 + entry.shown * 0.93) * entry.legible;
-    face.mesh.material.opacity = opacity;
+    ring.material.uniforms.opacity.value = opacity;
+    badge.mesh.material.opacity = opacity;
     label.mesh.material.opacity = opacity;
 
     // Trading ripple + glow
@@ -523,25 +529,35 @@ export function tickVisualization(time, dt) {
     const pulse = age < 1 ? (1 - age) * entry.rippleStrength : 0;
     ripple.visible = pulse > 0 && entry.shown > 0.5;
     if (ripple.visible) {
-      ripple.position.copy(face.mesh.position);
+      ripple.position.copy(ring.position);
       ripple.scale.setScalar(faceSize * (1 + age * 0.45));
       ripple.material.opacity = pulse;
     }
 
-    // Color
+    // Marble: the picture, or plain glass in the color of the chance until there is one
     const price = shownPrice(event);
-    chanceColor(price, color).multiplyScalar((0.07 + entry.shown * 0.93) * (0.3 + entry.legible * 0.7));
-    sphere.material.color.copy(color);
-    sphere.material.emissive.copy(color);
-    sphere.material.roughness = 1 - entry.shown * 0.68; // no highlights on what is faded back
-    sphere.material.emissiveIntensity = 0.4 + pulse * 0.9;
+    const glass = sphere.material.uniforms;
+    const picture = getPicture(event.picture);
+    if (picture) glass.picture.value = picture;
+    glass.pictured.value += ((picture ? 1 : 0) - glass.pictured.value) * move;
+    chanceColor(price, glass.tint.value);
+    glass.light.value = (0.05 + entry.shown * 0.95) * (0.15 + entry.legible * 0.85);
+    glass.pulse.value = pulse;
+
+    // Ring: starts at a blue that stands out from the unfilled part
+    const gauge = ring.material.uniforms;
+    gauge.chance.value = Math.min(price ?? 0, 1);
+    chanceColor(0.55 + (price ?? 0) * 0.45, gauge.fill.value);
+    const selected = id === selectedId;
+    gauge.track.value.copy(selected ? TRACK_SELECTED : TRACK);
+    gauge.width.value = selected ? RING_WIDTH_SELECTED : RING_WIDTH;
 
     // Text, only when what it says has changed
     const percent = formatPercent(price);
     const change = cursor === null ? formatChange(headlineOutcome(event).change) : '';
     if (redraws > 0 && percent !== entry.shownPercent) {
       entry.shownPercent = percent;
-      drawFace(entry, price);
+      drawBadge(entry, percent);
       redraws--;
     }
     if (redraws > 0 && change !== entry.shownChange) {
@@ -559,7 +575,7 @@ export function tickVisualization(time, dt) {
     mesh.scale.set(HEADING_WIDTH, HEADING_WIDTH / 2, 1).multiplyScalar(heading.scale);
     faceViewer(mesh, mesh.position);
     const hovered = category === hoveredCategory;
-    mesh.material.color.set(hovered ? INK : INK_MUTED);
+    mesh.material.color.set(hovered ? INK : categoryColor(category));
     // A dimmed title stays legible enough to pick: it is how you get to its section
     const lit = hovered || visibleCategories.has(category);
     const opacity = heading.covered ? 0 : lit ? 0.95 : 0.35;

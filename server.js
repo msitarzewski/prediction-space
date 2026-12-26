@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { Feed } from './feed.js';
 
 const HTTP_PORT = Number(process.env.PORT) || 8003;
+const HTTP_HOST = process.env.HOST; // undefined = every address of this machine
 const ROOT = import.meta.dirname;
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 
@@ -104,6 +105,9 @@ export function network(ip) {
 // Only what the page needs. Everything else in the folder stays private.
 const PUBLIC_FILE = /^\/(?:src\/(?:[\w-]+\/)*[\w-]+\.js|images\/[\w-]+\.(?:png|jpg|svg|webp))$/;
 
+// Market pictures, passed on by the feed
+const PICTURE = /^\/pictures\/([0-9a-f]{16})$/;
+
 // Scripts are served under /v/<version>/, where the version changes with their
 // content. The CDN and browsers cache them for hours, and after a deploy an old
 // scene.js must never be paired with a new main.js.
@@ -201,6 +205,17 @@ async function handleAPI(req, res, feed) {
   else sendJSON(res, history, 60);
 }
 
+async function handlePicture(res, feed, key) {
+  const picture = await feed.picture(key);
+  if (!picture) {
+    safeEnd(res, 404, 'Not Found');
+    return;
+  }
+  // The key changes with the picture's address
+  res.writeHead(200, { 'Content-Type': picture.type, 'Cache-Control': 'public, max-age=86400' });
+  res.end(picture.body);
+}
+
 // ---- Request handler --------------------------------------------------------
 
 function handleRequest(req, res, feed) {
@@ -229,6 +244,15 @@ function handleRequest(req, res, feed) {
     if (req.url.startsWith('/api/')) {
       handleAPI(req, res, feed).catch((err) => {
         console.error('API error:', err.message);
+        safeEnd(res, 500, 'Internal Server Error');
+      });
+      return;
+    }
+
+    const picture = req.url.match(PICTURE);
+    if (picture) {
+      handlePicture(res, feed, picture[1]).catch((err) => {
+        console.error('Picture error:', err.message);
         safeEnd(res, 500, 'Internal Server Error');
       });
       return;
@@ -306,7 +330,7 @@ if (import.meta.main) {
     console.error('Cannot start:', err.message);
     process.exit(1);
   });
-  server.listen(HTTP_PORT, () => {
-    console.log(`prediction-space running on http://0.0.0.0:${HTTP_PORT}`);
+  server.listen(HTTP_PORT, HTTP_HOST, () => {
+    console.log(`prediction-space running on http://${HTTP_HOST ?? '0.0.0.0'}:${HTTP_PORT}`);
   });
 }
