@@ -170,6 +170,9 @@ const ringFragment = /* glsl */ `
   uniform vec3 track;
   uniform vec3 fill;
   uniform float opacity;
+  uniform float mark;    // where another exchange puts the chance, or below 0 for nowhere
+  uniform vec3 markInk;
+  uniform vec3 markEdge;
   varying vec2 vPoint;
 
   const float RADIUS = 0.9;
@@ -187,9 +190,22 @@ const ringFragment = /* glsl */ `
 
     float onTrack = 1.0 - smoothstep(width - soft, width + soft, circle);
     float filled = chance > 0.0 ? 1.0 - smoothstep(width - soft, width + soft, arc) : 0.0;
-    float alpha = max(onTrack, filled) * opacity;
+    vec3 color = mix(track, fill, filled);
+    float alpha = max(onTrack, filled);
+
+    if (mark >= 0.0) { // a tick across the ring, with a dark edge to stand out from the palest blue
+      vec2 out_ = vec2(sin(mark * TURN), cos(mark * TURN));
+      vec2 tick = vec2(max(abs(dot(vPoint, out_) - RADIUS) - 0.055, 0.0), dot(vPoint, vec2(out_.y, -out_.x)));
+      float far = length(tick);
+      float ink = 1.0 - smoothstep(0.024 - soft, 0.024 + soft, far);
+      float edge = 1.0 - smoothstep(0.045 - soft, 0.045 + soft, far);
+      color = mix(mix(color, markEdge, edge), markInk, ink);
+      alpha = max(alpha, edge);
+    }
+
+    alpha *= opacity;
     if (alpha < 0.004) discard;
-    gl_FragColor = vec4(mix(track, fill, filled), alpha);
+    gl_FragColor = vec4(color, alpha);
     #include <colorspace_fragment>
   }
 `;
@@ -204,6 +220,9 @@ export function ringMaterial() {
       track: { value: new THREE.Color() },
       fill: { value: new THREE.Color() },
       opacity: { value: 1 },
+      mark: { value: -1 },
+      markInk: { value: new THREE.Color('#ffffff') },
+      markEdge: { value: new THREE.Color('#0b1430') },
     },
     transparent: true,
     depthWrite: false,

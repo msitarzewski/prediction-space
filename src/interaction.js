@@ -13,7 +13,7 @@ import {
   getEntry, getTargets, getHeadingTargets, getMarketsGroup, getHistory, getTimeCursor, setHovered, setSelected, chanceColor,
 } from './visualization.js';
 import {
-  headlineOutcome, formatPercent, formatChange, formatVolume, timing,
+  headlineOutcome, chanceInUS, inPlay, formatPercent, formatChange, formatGap, formatVolume, timing,
 } from './data/polymarket.js';
 
 // ---- DOM refs ---------------------------------------------------------------
@@ -169,6 +169,27 @@ $('detail-spark').addEventListener('pointerleave', () => {
   if (selectedId !== null) renderSpark(getEntry(selectedId).event);
 });
 
+/** What Polymarket US says, for a market that both exchanges have. */
+function renderComparison(event, headline) {
+  const other = chanceInUS(event);
+  const late = event.us && inPlay(event);
+  $('detail-us').hidden = other === null && !late;
+  if ($('detail-us').hidden) return;
+  if (!$('detail-us').firstChild) {
+    const link = el('a', '', 'Polymarket US');
+    link.target = '_blank';
+    link.rel = 'noopener';
+    $('detail-us').append(el('b'), ' on ', link, el('span'));
+  }
+  const [chance, on, link, rest] = $('detail-us').childNodes;
+  link.href = `https://polymarket.us/event/${encodeURIComponent(event.us.slug)}`;
+  chance.textContent = late ? '' : formatPercent(other);
+  on.textContent = late ? '' : ' on ';
+  rest.textContent = late
+    ? " isn't compared during play: its price arrives too late"
+    : `, ${formatGap(headline.price, other)}`;
+}
+
 function renderDetail() {
   const { event } = getEntry(selectedId);
   const headline = headlineOutcome(event);
@@ -178,6 +199,7 @@ function renderDetail() {
   $('detail-name').textContent = headline.name;
   const change = formatChange(headline.change);
   $('detail-change').textContent = change && `${change} pts today`;
+  renderComparison(event, headline);
   renderSpark(event);
 
   const rows = event.binary ? [] : [...event.outcomes].sort((a, b) => b.price - a.price).map((outcome) => {
@@ -187,7 +209,9 @@ function renderDetail() {
     const fill = el('div', 'outcome-fill');
     fill.style.width = `${outcome.price * 100}%`;
     bar.append(fill);
-    row.append(el('span', 'outcome-name', outcome.name), el('span', 'outcome-pct', formatPercent(outcome.price)), bar);
+    const chance = el('span', 'outcome-pct', formatPercent(outcome.price));
+    if (outcome.us != null && !inPlay(event)) chance.prepend(el('span', 'outcome-us', `US ${formatPercent(outcome.us)}`));
+    row.append(el('span', 'outcome-name', outcome.name), chance, bar);
     return row;
   });
   if (event.moreOutcomes > 0) rows.push(el('div', 'outcome-more', `+ ${event.moreOutcomes} more on Polymarket`));
@@ -355,6 +379,11 @@ function drawXRPanel(event) {
   text(headline.name, nameX, 118, '500 26px', '#a3aec8', 'left', CANVAS_W - nameX - 36);
   const change = formatChange(headline.change);
   if (change) text(`${change} pts today`, nameX, 148, '600 24px', '#ffa04d');
+  const other = chanceInUS(event);
+  if (other !== null) {
+    const x = change ? nameX + ctx.measureText(`${change} pts today`).width + 20 : nameX;
+    text(`US ${formatPercent(other)}, ${formatGap(headline.price, other)}`, x, 148, '600 24px', '#eef3ff', 'left', CANVAS_W - x - 36);
+  }
 
   const line = sparkline(event, CANVAS_W - 72, 90);
   if (line) {

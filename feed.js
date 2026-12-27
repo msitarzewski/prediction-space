@@ -6,12 +6,14 @@
  *   - Market WebSocket  → live order book prices (batched to one message a second)
  *   - Data API          → hourly price history for the past week
  *   - Picture storage   → the picture of each market
+ *   - Polymarket US     → its prices for the same questions, only when asked to compare
  *
  * It only talks to Polymarket while somebody is watching.
  */
 
 import { createHash } from 'node:crypto';
 import { setTimeout as setTimeoutAsync } from 'node:timers/promises';
+import { Comparison } from './compare.js';
 import { normalizeEvent, headlineOutcome, bookPrice } from './src/data/polymarket.js';
 
 const GAMMA = 'https://gamma-api.polymarket.com/events';
@@ -101,7 +103,9 @@ export function resampleHourly(points, t0, hours = HISTORY_HOURS) {
 }
 
 export class Feed {
-  constructor({ getJSON = fetchJSON, getPicture = fetchPicture, WebSocketClass = globalThis.WebSocket, log = console } = {}) {
+  constructor({
+    getJSON = fetchJSON, getPicture = fetchPicture, WebSocketClass = globalThis.WebSocket, log = console, compare = false,
+  } = {}) {
     this.getJSON = getJSON;
     this.getPicture = getPicture;
     this.WebSocketClass = WebSocketClass;
@@ -132,6 +136,13 @@ export class Feed {
     this._historyLoad = null;
 
     this._pictures = new Map();   // key -> { source, load, failedAt }
+
+    this._comparison = compare ? new Comparison({
+      getJSON,
+      log,
+      onPairs: () => this._broadcast('snapshot', this.snapshot()),
+      onPrices: (prices) => this._broadcast('us', prices),
+    }) : null;
   }
 
   // ---- Snapshot -------------------------------------------------------------
@@ -191,6 +202,7 @@ export class Feed {
       const live = bookPrice(book);
       if (live !== null) movePrice(this._outcomes.get(book.key), live);
     }
+    this._comparison?.follow(this.events);
     this._waiting.clear();
     this._broadcast('snapshot', this.snapshot());
   }
@@ -251,6 +263,7 @@ export class Feed {
     } else {
       this._pollIn(0);
     }
+    this._comparison?.start();
   }
 
   _pollIn(ms) {
@@ -276,6 +289,7 @@ export class Feed {
     clearTimeout(this._lingerTimer);
     this._timers.forEach(clearInterval);
     this._timers = [];
+    this._comparison?.stop();
     clearTimeout(this._pollTimer);
     clearTimeout(this._socketRetry);
     this._socketRetry = null;

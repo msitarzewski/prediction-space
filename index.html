@@ -120,6 +120,8 @@
     #detail-chance { font-size: 48px; font-weight: 700; line-height: 1; }
     #detail-name { color: var(--muted); }
     #detail-change { color: var(--movement); font-weight: 600; }
+    #detail-us { margin: -6px 0 18px; color: var(--muted); }
+    #detail-us b, #detail-us a { color: var(--ink); }
     .spark { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; }
     #detail-spark { width: 100%; height: 72px; overflow: visible; touch-action: none; cursor: crosshair; }
     .spark-base { stroke: var(--line); }
@@ -134,6 +136,7 @@
     .outcome-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .outcome-pct { font-variant-numeric: tabular-nums; }
     .outcome-bar { grid-column: 1 / -1; height: 5px; border-radius: 3px; background: rgba(51, 140, 237, 0.18); overflow: hidden; }
+    .outcome-us { color: var(--muted); font-weight: 400; margin-right: 10px; }
     .outcome-fill { height: 100%; border-radius: 0 3px 3px 0; background: var(--odds); transition: width 0.4s; }
     .outcome-more { color: var(--muted); font-size: 12.5px; }
     .facts { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; gap: 12px; margin: 20px 0 16px; padding-top: 14px; border-top: 1px solid var(--line); }
@@ -206,6 +209,7 @@
           <label><input type="radio" name="sort" value="moving" checked>Moving</label>
           <label><input type="radio" name="sort" value="volume">Volume</label>
           <label><input type="radio" name="sort" value="ending">Ending</label>
+          <label class="comparison" hidden><input type="radio" name="sort" value="gap">Gap</label>
         </fieldset>
       </div>
     </div>
@@ -218,6 +222,7 @@
         <dt>Size</dt><dd>Traded in the last 24 hours</dd>
         <dt>Distance</dt><dd>Closer resolves sooner</dd>
         <dt>Orange</dt><dd>Movement: ripples are live price changes, arrows are points gained or lost today</dd>
+        <dt class="comparison" hidden>White mark</dt><dd class="comparison" hidden>The chance on Polymarket US, where it asks the same question. Its traders, rules and prices are its own</dd>
         <dt>Title color</dt><dd>Its section, as in the buttons above the list</dd>
         <dt>Sections</dt><dd>Pick a section's name to bring it to the front, and again to put it back</dd>
       </dl>
@@ -231,6 +236,7 @@
       <div id="detail-chance"></div>
       <div><div id="detail-name"></div><div id="detail-change"></div></div>
     </div>
+    <p id="detail-us" hidden></p>
     <div id="detail-history">
       <div class="spark">
         <svg id="detail-spark" viewBox="0 0 320 72" preserveAspectRatio="none" role="img"></svg>
