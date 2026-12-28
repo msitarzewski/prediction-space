@@ -8,6 +8,7 @@
  *   distance        time to resolution, sooner is closer
  *   orange          movement: a ripple when it trades, an arrow for the day's change
  *   title color     the section it belongs to
+ *   white mark      the chance on Polymarket US, when the server compares the two
  *
  * One category at a time can be brought to the front, with the rest dimmed behind it.
  */
@@ -18,7 +19,7 @@ import {
   packWall, depthFor, depthInFront, depthBehind, placeFlat, placeAround, marketBox, headingBox, overlaps,
 } from './layout.js';
 import { getPicture, keepPictures, marbleMaterial, ringMaterial } from './glass.js';
-import { CATEGORIES, headlineOutcome, formatPercent, formatChange } from './data/polymarket.js';
+import { CATEGORIES, headlineOutcome, chanceInUS, formatPercent, formatChange } from './data/polymarket.js';
 
 // ---- Constants --------------------------------------------------------------
 
@@ -179,7 +180,7 @@ function drawBadge(entry, percent) {
   entry.badge.mesh.material.map.needsUpdate = true;
 }
 
-/** Title, then what the number refers to and how far it moved today. */
+/** Title, then what the number refers to, how far it moved today and what it is elsewhere. */
 function drawLabel(entry) {
   const { ctx } = entry.label;
   const { width, height } = ctx.canvas;
@@ -197,15 +198,19 @@ function drawLabel(entry) {
   ctx.font = `500 43px ${FONT}`;
   const change = entry.shownChange ? ` ${entry.shownChange}` : '';
   const changeWidth = ctx.measureText(change).width;
-  const name = event.binary ? '' : ellipsize(ctx, headline.name, width - 8 - changeWidth);
+  const other = entry.shownOther ? `  ${entry.shownOther}` : '';
+  const otherWidth = ctx.measureText(other).width;
+  const name = event.binary ? '' : ellipsize(ctx, headline.name, width - 8 - changeWidth - otherWidth);
   const nameWidth = ctx.measureText(name).width;
   const y = lines.length * 56 + 2;
   ctx.textAlign = 'left';
-  const x = (width - nameWidth - changeWidth) / 2;
+  const x = (width - nameWidth - changeWidth - otherWidth) / 2;
   ctx.fillStyle = INK_MUTED;
   ctx.fillText(name, x, y);
   ctx.fillStyle = MOVEMENT;
   ctx.fillText(change, x + nameWidth, y);
+  ctx.fillStyle = INK;
+  ctx.fillText(other, x + nameWidth + changeWidth, y);
   entry.label.mesh.material.map.needsUpdate = true;
 }
 
@@ -277,6 +282,7 @@ function createEntry(event) {
     shown: 1,                       // 1 = in the current filter, 0 = faded back
     shownPercent: null,
     shownChange: null,
+    shownOther: '',
     phase: (Number(event.id) % 628) / 100,
   };
 }
@@ -551,6 +557,8 @@ export function tickVisualization(time, dt) {
     const selected = id === selectedId;
     gauge.track.value.copy(selected ? TRACK_SELECTED : TRACK);
     gauge.width.value = selected ? RING_WIDTH_SELECTED : RING_WIDTH;
+    const inUS = cursor === null ? chanceInUS(event) : null; // only known for now
+    gauge.mark.value = inUS ?? -1;
 
     // Text, only when what it says has changed
     const percent = formatPercent(price);
@@ -560,8 +568,10 @@ export function tickVisualization(time, dt) {
       drawBadge(entry, percent);
       redraws--;
     }
-    if (redraws > 0 && change !== entry.shownChange) {
+    const other = inUS === null ? '' : `US ${formatPercent(inUS)}`;
+    if (redraws > 0 && (change !== entry.shownChange || other !== entry.shownOther)) {
       entry.shownChange = change;
+      entry.shownOther = other;
       drawLabel(entry);
       redraws--;
     }

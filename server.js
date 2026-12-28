@@ -324,7 +324,11 @@ if (import.meta.main) {
     console.error('Unhandled rejection (server still running):', err);
   });
 
-  const server = createServer(new Feed());
+  // Prices from Polymarket US may not be passed on without its written permission
+  const compare = process.env.POLYMARKET_US === '1';
+  if (compare) console.warn('Comparing with Polymarket US: for private use only');
+
+  const server = createServer(new Feed({ compare }));
   // Except this one: without a port there is nothing to keep running for.
   server.once('error', (err) => {
     console.error('Cannot start:', err.message);

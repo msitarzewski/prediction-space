@@ -16,7 +16,7 @@ import {
   selectMarket, clearSelection, stepBack, onSelect, onSection, refreshSelection, formatTime,
 } from './interaction.js';
 import {
-  CATEGORIES, headlineOutcome, formatPercent, formatChange, formatVolume, timing,
+  CATEGORIES, headlineOutcome, chanceInUS, formatPercent, formatChange, formatGap, formatVolume, timing,
 } from './data/polymarket.js';
 
 const $ = (id) => document.getElementById(id);
@@ -44,10 +44,15 @@ const endsAt = (e) => {
   const ms = e.endDate ? new Date(e.endDate) - Date.now() : Infinity;
   return ms > 0 ? ms : Infinity; // already past: waiting for a result, not ending soon
 };
+const gap = (e) => {
+  const other = chanceInUS(e);
+  return other === null ? -1 : Math.abs(other - headlineOutcome(e).price);
+};
 const SORTS = {
   moving: (a, b) => Math.abs(headlineOutcome(b).change ?? 0) - Math.abs(headlineOutcome(a).change ?? 0),
   volume: (a, b) => b.volume24hr - a.volume24hr,
   ending: (a, b) => endsAt(a) - endsAt(b),
+  gap: (a, b) => gap(b) - gap(a) || b.volume24hr - a.volume24hr,
 };
 
 function matches(event) {
@@ -84,8 +89,13 @@ function fillRow(row, event) {
   set(row.parts.title, event.title);
   set(row.parts.chance, formatPercent(headline.price));
   set(row.parts.change, formatChange(headline.change));
-  const detail = sort === 'volume' ? `${formatVolume(event.volume24hr)} today` : timing(event);
-  set(row.parts.sub, event.binary ? detail : `${headline.name} · ${detail}`);
+  const other = chanceInUS(event);
+  let detail = timing(event);
+  if (sort === 'volume') detail = `${formatVolume(event.volume24hr)} today`;
+  if (sort === 'gap') detail = other === null ? 'Not compared' : `US ${formatPercent(other)}, ${formatGap(headline.price, other)}`;
+  const parts = event.binary ? [detail] : [headline.name, detail];
+  if (sort === 'gap') parts.reverse(); // the end is what gets cut off
+  set(row.parts.sub, parts.join(' · '));
   row.button.setAttribute('aria-current', String(event.id === selectedId));
 }
 
@@ -104,7 +114,7 @@ function renderList() {
   if (focused?.classList.contains('row') && focused.isConnected) focused.focus({ preventScroll: true });
 
   $('count').textContent = visible.length === events.length
-    ? `${events.length} markets` : `${visible.length} of ${events.length} markets`;
+    ? `${events.length} markets` : `${visible.length} of ${events.length}`;
   $('empty').hidden = visible.length > 0 || events.length === 0;
 }
 
@@ -169,9 +179,18 @@ $('sort').addEventListener('change', (e) => {
 
 setFilter(matches);
 
+/** Everything about Polymarket US stays away unless the server compares with it. */
+function offerComparison(available) {
+  for (const part of document.querySelectorAll('.comparison')) part.hidden = !available;
+  if (available || sort !== 'gap') return;
+  sort = 'moving';
+  $('sort').querySelector('[value="moving"]').checked = true;
+}
+
 /** New snapshot: rebuild everything that depends on which events exist. */
 export function updateList(next, stale) {
   events = next;
+  offerComparison(events.some((e) => e.us));
   renderCategories();
   renderList();
   openFromHash(stale);

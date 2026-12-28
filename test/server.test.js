@@ -33,12 +33,13 @@ class FakeSocket {
   }
 }
 
-async function setup(t, getJSON, getPicture) {
+async function setup(t, getJSON, getPicture, options) {
   FakeSocket.open.length = 0;
   const requests = [];
   const feed = new Feed({
     WebSocketClass: FakeSocket,
     log: { error() {} },
+    ...options,
     getPicture,
     getJSON: async (url) => {
       requests.push(url);
@@ -316,6 +317,35 @@ test('a picture that fails is a 404, and is not hammered', async (t) => {
   assert.equal(asked, 2, 'a new snapshot does not start over');
 });
 
+test('Polymarket US is only asked when the server is told to compare', async (t) => {
+  const { requests, base } = await setup(t);
+  const stream = await openStream(base);
+  const { data } = await stream.next();
+  await sleep(20);
+  stream.close();
+  assert.ok(requests.length > 0);
+  assert.ok(requests.every((url) => !url.includes('polymarket.us')));
+  assert.ok(data.events.every((event) => !('us' in event) && event.outcomes.every((o) => !('us' in o))));
+});
+
+test('trouble at Polymarket US never reaches the visitors', async (t) => {
+  const asked = [];
+  const { base } = await setup(t, async (url) => {
+    if (url.includes('polymarket.us')) {
+      asked.push(url);
+      throw new Error('down');
+    }
+    return url.includes('prices-history') ? { data: [] } : [rawEvent(1, 0.4)];
+  }, undefined, { compare: true });
+  const stream = await openStream(base);
+  const { event, data } = await stream.next();
+  stream.close();
+  assert.ok(asked.length > 0);
+  assert.equal(event, 'snapshot');
+  assert.equal(data.stale, false);
+  assert.equal(data.events[0].outcomes[0].price, 0.4);
+});
+
 // ---- Files ------------------------------------------------------------------
 
 /** fetch() tidies up "..", so send the path exactly as an attacker would. */
@@ -335,7 +365,7 @@ test('only the files the page needs are public', async (t) => {
   assert.equal(await status('/src/data/polymarket.js'), 200);
   assert.equal(await status('/images/screen.png'), 200);
   assert.equal(await status('/', 'POST'), 405);
-  for (const path of ['/server.js', '/feed.js', '/package.json', '/deploy.sh', '/.git/config', '/.gitignore', '/src/',
+  for (const path of ['/server.js', '/feed.js', '/compare.js', '/package.json', '/deploy.sh', '/.git/config', '/.gitignore', '/src/',
     '/src/../server.js', '/src/%2e%2e/server.js', '/v/abc/server.js', '/v/abc/src/../../server.js', '/src/nope.js', '/api/events']) {
     assert.equal(await status(path), 404, path);
   }

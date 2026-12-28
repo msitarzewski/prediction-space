@@ -58,6 +58,7 @@ npm test
 | `PORT` | `8003` | Port to listen on |
 | `HOST` | every address | Address to listen on. `127.0.0.1` keeps it to this machine, for when a proxy is in front |
 | `ALLOWED_ORIGIN` | `*` | Which site may call the API from a browser |
+| `POLYMARKET_US` | off | `1` compares prices with Polymarket US. **For private use only**: its rulebook forbids passing its data on without written permission |
 
 Headsets only offer WebXR over HTTPS, so put it behind a reverse proxy such as Caddy or nginx. `/api/stream` is a long-lived response: the proxy must not buffer it. Rate limits count visitors by `CF-Connecting-IP`, then `X-Forwarded-For`, so visitors should only be able to reach the server through your proxy.
 
@@ -74,6 +75,7 @@ Polymarket ──▶ feed.js ──▶ server.js ──▶ polymarket.js ──�
 ```
 server.js             HTTP: page, scripts, pictures, API, rate limits
 feed.js               The one connection to Polymarket, shared by every visitor
+compare.js            Finds the same questions on Polymarket US, when asked to
 index.html            Page, styles, import map
 src/
   main.js             Connects the feed to the scene and the interface
@@ -90,6 +92,8 @@ test/                 node --test
 **One feed for everyone.** The server fetches the events every two minutes, follows prices over Polymarket's WebSocket, and sends each browser one snapshot, then only the prices that changed, at most once a second. Ten visitors cost Polymarket the same as one, and with nobody watching the server disconnects. If Polymarket stops answering, visitors keep the last data, marked **Delayed**.
 
 **Nothing covers anything.** `layout.js` packs the markets into one cluster per category with room for every title, tries fifteen arrangements for the shape of your screen, and keeps the one in use unless another is clearly better. Depth runs along your line of sight, so it adds parallax without pushing one market in front of another.
+
+**A second opinion.** Polymarket's exchange for the US has its own traders, so its prices differ. With `POLYMARKET_US=1`, a white mark on the ring shows its chance for the markets both have, the details list it for every outcome, and **Gap** sorts by how far apart the two are. Only what surely asks the same question is paired: games by teams, league and starting time, the rest by title, year and outcomes. Its prices arrive up to a minute and a half late, so games aren't compared once they start, and nothing is while you rewind.
 
 **Glass.** Each marble bends the light that enters it, for each eye separately in a headset, so the picture swells in the middle and curls up at the edge like the real thing. Polymarket's storage doesn't let other sites use its pictures in 3D, so the server passes them on: only those of the markets on the wall, only from that storage, and in Polymarket's own small size when it can get it.
 

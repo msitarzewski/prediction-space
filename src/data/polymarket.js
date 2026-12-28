@@ -174,6 +174,20 @@ export function bookPrice({ bid, ask, last }) {
   return last ?? null;
 }
 
+/** Has a game begun? Always false for anything that isn't one. */
+export function inPlay(event, now = Date.now()) {
+  return Boolean(event.startsAt) && new Date(event.startsAt) <= now;
+}
+
+/**
+ * The chance of the headline outcome on Polymarket US, or null when there is nothing
+ * to compare. Its prices arrive up to a minute and a half late, so during a game they
+ * would only show who scored in the meantime.
+ */
+export function chanceInUS(event, now = Date.now()) {
+  return inPlay(event, now) ? null : headlineOutcome(event).us ?? null;
+}
+
 // ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
@@ -191,6 +205,14 @@ export function formatChange(change) {
   const points = Math.round((change ?? 0) * 100);
   if (points === 0) return '';
   return `${points > 0 ? '▲' : '▼'}${Math.abs(points)}`;
+}
+
+/** How far the other exchange is from ours, in words that agree with the two numbers next to them. */
+export function formatGap(price, other) {
+  if (formatPercent(price) === formatPercent(other)) return 'about the same';
+  const points = Math.round(other * 100) - Math.round(price * 100);
+  if (points === 0) return 'about the same';
+  return `${Math.abs(points)} point${Math.abs(points) === 1 ? '' : 's'} ${points > 0 ? 'higher' : 'lower'}`;
 }
 
 export function formatVolume(v) {
@@ -241,6 +263,7 @@ const SILENCE_MS = 5 * 60_000; // snapshots come every two minutes
  * One server-sent-events stream carrying full snapshots and live price changes.
  *   "update"   — a new set of events             { events, stale }
  *   "tick"     — prices moved                    { changed: Map<eventId, delta> }
+ *   "compared" — Polymarket US prices moved      { changed: Set<eventId> }
  *   "history"  — hourly prices for the past week { t0, step, series }
  *   "status"   — 'live' | 'delayed' (the server can't reach Polymarket) | 'reconnecting'
  */
@@ -303,6 +326,7 @@ export class MarketFeed extends EventTarget {
       this._setEvents(events, stale);
     });
     source.addEventListener('prices', (e) => this._applyPrices(JSON.parse(e.data)));
+    source.addEventListener('us', (e) => this._applyUS(JSON.parse(e.data)));
 
     // The browser retries dropped streams by itself but gives up for good on an
     // HTTP error (a 502 during a deploy, say), so always reconnect on our terms.
@@ -332,6 +356,17 @@ export class MarketFeed extends EventTarget {
       changed.set(hit.event.id, Math.max(previous, Math.abs(delta)));
     }
     if (changed.size > 0) this._emit('tick', { changed });
+  }
+
+  _applyUS(prices) {
+    const changed = new Set();
+    for (const [key, price] of Object.entries(prices)) {
+      const hit = this._byKey.get(key);
+      if (!hit) continue;
+      hit.outcome.us = price;
+      changed.add(hit.event.id);
+    }
+    if (changed.size > 0) this._emit('compared', { changed });
   }
 
   async _loadHistory() {

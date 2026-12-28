@@ -26,6 +26,10 @@ feed.addEventListener('tick', (e) => {
   updateRows(e.detail.changed);
   refreshSelection(e.detail.changed);
 });
+feed.addEventListener('compared', (e) => {
+  updateRows(e.detail.changed);
+  refreshSelection(e.detail.changed);
+});
 feed.addEventListener('history', (e) => {
   setHistory(e.detail);
   enableTimeline();
